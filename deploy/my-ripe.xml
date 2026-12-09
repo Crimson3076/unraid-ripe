@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Container version="2">
   <Name>ripe</Name>
-  <Repository>ripe:stage1</Repository>
+  <Repository>ghcr.io/crimson3076/unraid-ripe:latest</Repository>
   <Registry/>
   <Network>bridge</Network>
   <MyIP/>
@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/Crimson3076/unraid-ripe/issues</Support>
   <Project>https://github.com/Crimson3076/unraid-ripe</Project>
-  <Overview>Read-only, evidence-backed updates for Unraid, Docker and Home Assistant. Stage 1 tracks and explains updates; it never pulls images, executes commands or installs updates. Build ripe:stage1 locally before installing. Optional integrations and notifications require configuration. The port binds to loopback by default; for LAN access choose a specific private interface in Extra Parameters and add its address to Allowed WebUI hosts. Review the timezone and read-only mounts.</Overview>
+  <Overview>Read-only, evidence-backed updates for Unraid, Docker and Home Assistant. Stage 1 tracks and explains updates; it never pulls images, executes commands or installs updates. Optional integrations and notifications require configuration. The port binds to loopback by default; for LAN access choose a specific private interface in Extra Parameters and add its address to Allowed WebUI hosts. Review the timezone and read-only mounts.</Overview>
   <Category>Tools: Network:Management</Category>
   <WebUI>http://[IP]:[PORT:8087]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Crimson3076/unraid-ripe/main/deploy/my-ripe.xml</TemplateURL>
@@ -20,7 +20,7 @@
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Requires>Locally built ripe:stage1 image. Configure optional Home Assistant and local Ollama integrations for update discovery, notifications and release analysis.</Requires>
+  <Requires>Configure optional Home Assistant and local Ollama integrations for update discovery, notifications and release analysis.</Requires>
   <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/ripe" Mode="rw" Description="Ripe SQLite database and local cache. The container writes only its own appdata." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/ripe</Config>
   <Config Name="Docker socket (read-only mount)" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Ripe restricts the Docker client to container/image GET requests. The ro mount alone does not restrict Docker API methods." Type="Path" Display="always" Required="true" Mask="false">/var/run/docker.sock</Config>
   <Config Name="Unraid templates (read only)" Target="/host/templates" Default="/boot/config/plugins/dockerMan/templates-user" Mode="ro" Description="Only project, icon and WebUI mapping metadata is read. Template environment variables are ignored." Type="Path" Display="advanced" Required="true" Mask="false">/boot/config/plugins/dockerMan/templates-user</Config>

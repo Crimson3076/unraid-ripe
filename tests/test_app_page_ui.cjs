@@ -79,5 +79,31 @@ const base={app:{id:'docker:drone',name:'DroneMobile',source:'docker',installed_
  assert(!more.open&&d.querySelectorAll('#history .release-row.history').length===5,'History rows carry the history style');
  dom.window.close();
 
- console.log('Ripe app page UI passed: rollup, compact rows, no-notes line, wording and collapsed history.');
+ // Rollup verdicts: an action item excluded for this setup is marked, with the local reason.
+ const breakingRelease=release('2026.6.5',TOKEN,{classification:{...classified('Token storage moved.',TOKEN),breaking:[{description:'Token storage moved.',evidence:TOKEN}]},
+   applicability:[{kind:'breaking',index:0,status:'does_not_apply',verified:true,reason:'No saved tokens here.',evidence:TOKEN,profile_evidence:'tokens'}]});
+ dom=await render({...base,pending:[breakingRelease],history:[],no_notes:[],rollup:{status:'ok',installed:'2026.4.10',groups:{action:[{...rollupItem('Token storage moved.','2026.6.5',TOKEN),kind:'breaking'}]}}});
+ d=dom.window.document;
+ const li=d.querySelector('.rollup-group.action li');
+ assert(li.classList.contains('not-applicable')&&li.querySelector('.applies-chip.no')&&li.querySelector('.applies-reason').textContent==='No saved tokens here.');
+ assert.equal(li.querySelector('.kind-chip').textContent,'Breaking');
+ dom.window.close();
+
+ // Profile config: dotted key/value rows round-trip to nested JSON with typed values.
+ const sent=[];
+ dom=new JSDOM(html,{url:'http://localhost/apps/docker%3Adrone',runScripts:'outside-only'});
+ const w=dom.window;w.matchMedia=()=>({matches:false});
+ const profiled={...base,pending:[],history:[],no_notes:[],rollup:null,app:{...base.app,profile:{tier:'general',config:{filesystem:{roms_folder:'roms'},cors:false}}}};
+ w.fetch=async(url,options={})=>{if(options.method==='PATCH')sent.push(JSON.parse(options.body));return {ok:true,json:async()=>profiled};};
+ w.eval(fs.readFileSync(path.join(root,'ripe/static/app.js'),'utf8'));await tick();await tick();
+ d=w.document;
+ const kvRows=()=>[...d.querySelectorAll("#kv-rows .kv-row")].map(r=>[...r.querySelectorAll('input')].map(i=>i.value));
+ assert.deepEqual(kvRows(),[['filesystem.roms_folder','roms'],['cors','false'],['','']]);
+ const last=d.querySelectorAll('#kv-rows .kv-row')[2].querySelectorAll('input');last[0].value='server.port';last[1].value='8080';
+ d.querySelector('[data-kv-remove]').click();
+ d.querySelector('#profile-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await tick();
+ assert.deepEqual(sent[0].config,{cors:false,server:{port:8080}});
+ dom.window.close();
+
+ console.log('Ripe app page UI passed: rollup, verdicts, compact rows, no-notes line, wording, collapsed history and config rows.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
