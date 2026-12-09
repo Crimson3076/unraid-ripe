@@ -118,7 +118,7 @@
   }
   const ignoreClick=e=>{const button=e.target.closest?.('[data-ignore],[data-undo]');if(!button)return;e.preventDefault();e.stopPropagation();void changeIgnore(button);};
   const queueOrder={recommended_now:0,read_first:1,ripe:2};
-  const filterOf={all:()=>true,attention:v=>['recommended_now','read_first','unknown'].includes(v.status),needs_mapping:v=>needsMapping(v.app)};
+  const filterOf={all:()=>true,attention:v=>['recommended_now','read_first'].includes(v.status),needs_mapping:v=>needsMapping(v.app)};
   const matches=(v,key)=>(filterOf[key]||(x=>x.status===key))(v);
   function renderGroups() {
     if(!dashboardData)return;
@@ -200,7 +200,7 @@
     if(c?.total)parts.push(`${c.done} of ${c.total}`);
     if(s.current)parts.push(s.current);
     const eta=s.phase==='analysing'?etaText(s.eta_seconds):'';
-    if(eta)parts.push(eta);
+    if(eta)parts.push(s.continues_later?`${eta} this run, then continues in the background`:eta);
     return parts.join(' · ');
   }
   function pollPanel(s) {
@@ -544,8 +544,8 @@
     $('#settings-form').onsubmit=async e=>{
       e.preventDefault();const form=e.currentTarget;const data=new FormData(form);const button=$('button[type=submit]',form);button.disabled=true;clearError('#settings-error');
       const fields=['quiet_start','quiet_end','timezone','digest_time','dashboard_url','ollama_url','local_model','local_keep_alive','gemini_model','classification_provider','notification_script','notification_channel','npm_database_path','cloudflared_config_path'];const values={};fields.forEach(name=>values[name]=data.get(name));
-      ['patch_soak_days','poll_hours','analysis_minutes','digest_weekday','local_context'].forEach(name=>values[name]=Number(data.get(name)));
-      ['patch_exception','notifications_enabled','second_opinion','include_stopped'].forEach(name=>values[name]=form.elements.namedItem(name).checked);
+      ['patch_soak_days','poll_hours','analysis_minutes','rollback_window','digest_weekday','local_context'].forEach(name=>values[name]=Number(data.get(name)));
+      ['patch_exception','notifications_enabled','second_opinion','include_stopped','label_rewrites'].forEach(name=>values[name]=form.elements.namedItem(name).checked);
       values.soak_days={infrastructure:Number(data.get('soak_infrastructure')),internet:Number(data.get('soak_internet')),general:Number(data.get('soak_general'))};
       values.notification_people=String(data.get('notification_people')).split(',').map(x=>x.trim()).filter(Boolean);
       try{const saved=await api('/api/settings',{method:'PATCH',body:JSON.stringify(values)});settings={...settings,...values,...saved};setForm(form,settings);zone=settings.timezone;text('#footer-timezone',`Ripe · ${zone}`);text('#settings-save-state','Saved. Your preferences are active.');toast('Settings saved.');}catch(error){errorAt('#settings-error',error);}finally{button.disabled=false;}

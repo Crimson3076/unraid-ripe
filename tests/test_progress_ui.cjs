@@ -55,6 +55,8 @@ async function boot(initial) {
  assert.equal(button.textContent.trim(),'Checking… 43%');assert(button.querySelector('.spinner'));
  assert.equal(fill.style.width,'43%');assert.equal(bar.getAttribute('aria-valuenow'),'43');
  assert.equal(line.textContent,'Analysing releases · 43 of 100 · jellyfin · about 6 min left');
+ await c.set(running({continues_later:true}));
+ assert.equal(line.textContent,'Analysing releases · 43 of 100 · jellyfin · about 6 min left this run, then continues in the background');
  await c.set(running({eta_seconds:null,current:'<b>x</b>'}));
  assert.equal(line.textContent,'Analysing releases · 43 of 100 · <b>x</b>','No ETA before three model calls');
  assert.equal(line.querySelector?.('b'),null);

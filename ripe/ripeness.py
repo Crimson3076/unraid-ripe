@@ -276,6 +276,8 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
         view.reason = "Review the applicable breaking/migration items and hard signals before deciding." if applicable_break or signals else ""
     elif unknown:
         queued = any(r.notes.strip() and r.classification is None for r in pending)
+        if queued and not latest_missing:
+            view.status_label = "Analysis pending"
         view.reason = ("Latest version has no release record or date; no safety conclusion can be made." if latest_missing else
                        "Analysis pending: release notes are queued for the local model." if queued else
                        "Release classification or changelog is unavailable; no safety conclusion can be made.")

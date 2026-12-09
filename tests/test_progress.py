@@ -156,3 +156,30 @@ async def test_poll_failure_is_reported(tmp_path, monkeypatch):
         assert 'secret-value' not in status['last_error']
     finally:
         manager.close()
+
+
+def test_eta_stops_at_this_runs_budget_and_says_it_continues(monkeypatch):
+    import ripe.progress as progress
+    clock = [1000.0]
+    monkeypatch.setattr(progress.time, 'monotonic', lambda: clock[0])
+    p = PollProgress()
+    p.start()
+    p.begin_analysis(600, background=200, budget_seconds=20 * 60)
+    for _ in range(3):
+        p.release_done('Unraid OS', 115)
+    snap = p.snapshot()
+    assert snap['eta_seconds'] == 20 * 60 and snap['continues_later'] is True
+    assert snap['releases']['total'] == 600 and snap['background'] == {'done': 0, 'total': 200}
+    p.background_done()
+    assert p.snapshot()['background']['done'] == 1 and p.snapshot()['releases']['done'] == 3
+    clock[0] += 19 * 60
+    assert p.eta_seconds() == 60
+
+
+def test_small_queue_finishes_inside_the_budget():
+    p = PollProgress()
+    p.start()
+    p.begin_analysis(5, budget_seconds=20 * 60)
+    for _ in range(3):
+        p.release_done('x', 10)
+    assert p.eta_seconds() == 20 and p.snapshot()['continues_later'] is False
