@@ -1,18 +1,15 @@
 import json
 from datetime import timedelta
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from ripe.config import Runtime
-from ripe.intelligence import build_rollup, rollup_key
-from ripe.intelligence import service as intelligence
-from ripe.intelligence.rollup import CHUNK_SIZE
-from ripe.models import AppRecord, Release, Settings, utcnow
+from ripe.intelligence import build_rollup, build_rollback
+from ripe.intelligence.rollup import manifest_items
+from ripe.models import AppRecord, Release, utcnow
 from ripe.sources.collector import RateLimited
 from ripe.service import Coordinator
-import ripe.service as service
 from ripe.sources.collector import CachedHTTP, RegistryReader, SourceError, manifest_diff
 
 SENSORS = 'Added new sensors, siren and shock switches, and trunk and locate buttons.'
@@ -24,197 +21,102 @@ def app(installed='2026.4.10', **kwargs):
                      latest_version='2026.7.2', upstream_repo='example/dronemobile', **kwargs)
 
 
-def release(version, notes, age=10):
+def release(version, notes, rows=None, age=10, status='ok'):
+    classification = None
+    if rows is not None:
+        classification = {'status': status, 'items': [
+            {'id': n, 'category': c, 'text': t, 'evidence': notes, 'section': '', 'severity': 'none', 'notable': False}
+            for n, (c, t) in enumerate(rows, 1)]}
     return Release(id=f'github:example/dronemobile:{version}', app_id='drone', version=version,
-                   published_at=utcnow() - timedelta(days=age), notes=notes)
+                   published_at=utcnow() - timedelta(days=age), notes=notes, classification=classification)
 
 
 def pending():
-    return [release('2026.6.4', SENSORS), release('2026.6.5', TOKEN), release('2026.6.6', ''),
-            release('2026.6.26', 'Docs only: HACS metadata.'), release('2026.7.2', '')]
+    return [release('2026.6.4', SENSORS, [('feature', 'New sensors, switches and buttons')]),
+            release('2026.6.5', TOKEN, [('migration', 'Reauthenticate after updating')]),
+            release('2026.6.6', ''),
+            release('2026.6.26', 'Docs only: HACS metadata.', [('docs', 'HACS metadata')]),
+            release('2026.7.2', '')]
 
 
-def item(text, version, quote, source='release'):
-    return {'text': text, 'source': source, 'release': version, 'evidence': quote}
+def test_rollup_groups_labels_and_cites_each_release():
+    rollup = build_rollup(app(), '2026.4.10', '2026.7.2', pending())
+    assert rollup['status'] == 'ok'
+    assert rollup['groups']['action'] == [{'text': 'Reauthenticate after updating', 'source': 'release', 'release': '2026.6.5',
+                                           'evidence': TOKEN, 'kind': 'migration'}]
+    assert rollup['groups']['features'][0]['release'] == '2026.6.4'
+    assert 'fixes' not in rollup['groups']  # docs-only lines are not shown
+    assert rollup['headline'] == 'What you need to do: Reauthenticate after updating (+1 more)'
+    assert rollup['no_notes'] == ['2026.6.6', '2026.7.2']
 
 
-def reply(**groups):
-    return json.dumps({g: groups.get(g, []) for g in ('action', 'security', 'features', 'fixes', 'under_the_hood')})
+def test_repeated_change_cites_the_release_that_introduced_it():
+    first = release('2026.5.0', 'Fix A', [('fix', 'Crash on start fixed')])
+    again = release('2026.6.0', 'Fix A again', [('fix', 'crash on start fixed')])
+    rollup = build_rollup(app(), '2026.4.10', '2026.6.0', [first, again])
+    assert [(i['text'], i['release']) for i in rollup['groups']['fixes']] == [('Crash on start fixed', '2026.5.0')]
 
 
-@pytest.mark.asyncio
-async def test_rollup_groups_items_and_drops_unsupported_ones(monkeypatch):
-    call = AsyncMock(return_value=reply(
-        features=[item('New sensors, siren/shock switches and trunk/locate buttons.', '2026.6.4', SENSORS)],
-        action=[item('Reauthenticate: token storage moved.', '2026.6.5', TOKEN)],
-        fixes=[item('Invented fix.', '2026.6.5', 'This sentence is not in any release.')],
-        security=[item('Cites a release outside the span.', '9.9.9', TOKEN)]))
-    monkeypatch.setattr(intelligence, '_call_model', call)
-    result = await build_rollup(app(), '2026.4.10', '2026.7.2', pending(), Settings())
-    assert result['status'] == 'ok'
-    assert list(result['groups']) == ['action', 'features']
-    assert result['groups']['features'][0]['release'] == '2026.6.4'
-    assert result['groups']['features'][0]['evidence'] == SENSORS
-    assert result['groups']['action'][0]['release'] == '2026.6.5'
-    assert result['headline'].startswith('What you need to do: Reauthenticate')
-    assert result['headline'].endswith('(+1 more)')
-    assert result['no_notes'] == ['2026.6.6', '2026.7.2']
-    # Releases without notes are never sent to the model.
-    sent = call.call_args.args[3]
-    assert [r['version'] for r in sent['releases']] == ['2026.6.4', '2026.6.5', '2026.6.26']
+def test_nothing_notable_is_said_plainly():
+    rollup = build_rollup(app(), '2026.4.10', '2026.7.2', [release('2026.7.2', 'Docs only.', [('docs', 'Docs')])])
+    assert rollup['status'] == 'ok' and rollup['groups'] == {}
+    assert rollup['headline'] == 'Nothing notable found since 2026.4.10.'
 
 
-@pytest.mark.asyncio
-async def test_prompt_names_every_category(monkeypatch):
-    call = AsyncMock(return_value=reply())
-    monkeypatch.setattr(intelligence, '_call_model', call)
-    await build_rollup(app(), '2026.4.10', '2026.7.2', pending(), Settings())
-    system = call.call_args.args[2]
-    for category in ('action', 'security', 'features', 'fixes', 'under_the_hood'):
-        assert category in system
+def test_image_and_manifest_facts_are_under_the_hood_without_a_model():
+    image = [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2', 'latest': '8.3'}]
+    manifest = [{'file': 'package.json', 'removed': ['"vite": "^5.1.0",'], 'added': ['"vite": "^6.0.1",', '"zod": "3.23.0"']}]
+    rollup = build_rollup(app(), '2026.4.10', '2026.7.2', [], image_diff=image, manifest_diff=manifest)
+    texts = [i['text'] for i in rollup['groups']['under_the_hood']]
+    assert texts == ['PHP changes from 8.2 to 8.3 in the container image.', 'vite 5.1.0 → 6.0.1', 'zod 3.23.0 added']
+    assert rollup['groups']['under_the_hood'][1]['evidence'] == 'package.json: added "vite": "^6.0.1",'
 
 
-@pytest.mark.asyncio
-async def test_nothing_notable_is_said_plainly(monkeypatch):
-    monkeypatch.setattr(intelligence, '_call_model', AsyncMock(return_value=reply()))
-    result = await build_rollup(app(), '2026.4.10', '2026.7.2', pending(), Settings())
-    assert result['status'] == 'ok' and result['groups'] == {}
-    assert result['headline'] == 'Nothing notable found since 2026.4.10; 2 releases have no notes.'
+def test_manifest_pairs_python_and_go_pins():
+    items = manifest_items([{'file': 'requirements.txt', 'removed': ['httpx==0.27.0'], 'added': ['httpx==0.28.1']},
+                            {'file': 'go.mod', 'removed': ['github.com/a/b v1.2.0'], 'added': ['github.com/a/b v1.3.0']}])
+    assert [i['text'] for i in items] == ['httpx 0.27.0 → 0.28.1', 'github.com/a/b v1.2.0 → v1.3.0']
+    odd = manifest_items([{'file': 'pyproject.toml', 'removed': [], 'added': ['[tool.ruff]']}])
+    assert odd[0]['text'] == 'pyproject.toml: 1 dependency line changed'
 
 
-@pytest.mark.asyncio
-async def test_image_env_diff_becomes_under_the_hood_without_a_model_call(monkeypatch):
-    call = AsyncMock()
-    monkeypatch.setattr(intelligence, '_call_model', call)
-    diff = [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2.12', 'latest': '8.3.4'}]
-    result = await build_rollup(app(), '2026.4.10', '2026.4.10', [], Settings(), image_diff=diff)
-    call.assert_not_awaited()
-    [fact] = result['groups']['under_the_hood']
-    assert fact['text'] == 'PHP changes from 8.2.12 to 8.3.4 in the container image.'
-    assert fact['source'] == 'image' and fact['evidence'] == 'PHP_VERSION: 8.2.12 → 8.3.4'
-    assert result['headline'].startswith('Under the hood: PHP changes')
+def test_unlabelled_span_is_unavailable_and_partial_span_is_noted():
+    unknown = release('2026.6.4', SENSORS, [], status='unknown')
+    unknown.classification['error'] = 'Local model is unavailable; no classification was inferred.'
+    image = [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2', 'latest': '8.3'}]
+    rollup = build_rollup(app(), '2026.4.10', '2026.6.4', [unknown], image_diff=image)
+    assert rollup['status'] == 'unavailable' and 'unavailable' in rollup['error']
+    assert rollup['groups']['under_the_hood'][0]['source'] == 'image'
+    partial = build_rollup(app(), '2026.4.10', '2026.6.5', [release('2026.6.4', SENSORS), pending()[1]], total=4)
+    assert partial['status'] == 'ok'
+    assert 'Covers the newest 2 of 4' in partial['span_note'] and '1 release is not analysed yet (2026.6.4)' in partial['span_note']
 
 
-@pytest.mark.asyncio
-async def test_manifest_changes_cite_the_diff_and_fabrications_are_dropped(monkeypatch):
-    manifest = [{'file': 'composer.json', 'removed': ['"php": ">=8.2"'], 'added': ['"php": ">=8.3"']}]
-    monkeypatch.setattr(intelligence, '_call_model', AsyncMock(return_value=reply(under_the_hood=[
-        item('PHP requirement raised to 8.3.', '', '"php": ">=8.3"', 'manifest'),
-        item('Node 22.', '', '"node": ">=22"', 'manifest')])))
-    result = await build_rollup(app(), '2026.4.10', '2026.7.2', [], Settings(), manifest_diff=manifest)
-    assert [i['text'] for i in result['groups']['under_the_hood']] == ['PHP requirement raised to 8.3.']
+def test_long_lists_are_capped_with_a_count():
+    rows = [('under_the_hood', f'Bump package{n}') for n in range(20)]
+    rollup = build_rollup(app(), '2026.4.10', '2026.6.4', [release('2026.6.4', 'deps', rows)])
+    assert len(rollup['groups']['under_the_hood']) == 15 and rollup['more'] == {'under_the_hood': 5}
 
 
-@pytest.mark.asyncio
-async def test_long_span_is_mapped_in_chunks_then_reduced(monkeypatch):
-    big = [release(f'2026.6.{n}', f'Added feature number {n}. ' + 'Filler text. ' * (CHUNK_SIZE // 20)) for n in range(1, 4)]
-    seen = []
-    async def fake(provider, model, prompt, payload, settings, key):
-        seen.append(payload)
-        if 'candidate_items' in payload:
-            merged = [i for items in payload['candidate_items'].values() for i in items]
-            return reply(features=merged[:1])
-        version = payload['releases'][0]['version']
-        return reply(features=[item(f'Feature {version}.', version, f'Added feature number {version[-1]}.')])
-    monkeypatch.setattr(intelligence, '_call_model', fake)
-    result = await build_rollup(app(), '2026.5.0', '2026.6.3', big, Settings())
-    assert len(seen) >= 3 and 'candidate_items' in seen[-1]
-    assert all(len(json.dumps(p)) < CHUNK_SIZE * 2 for p in seen)
-    assert [i['release'] for i in result['groups']['features']] == ['2026.6.1']
+def test_legacy_classifications_still_render():
+    legacy = Release(id='x', app_id='drone', version='2026.6.4', notes='Fixed sync.\nCVE-2026-1 fixed.',
+                     classification={'status': 'ok', 'tags': ['bugfix'], 'tag_evidence': {'bugfix': 'Fixed sync.'},
+                                     'security': [{'description': 'Advisory fixed', 'evidence': 'CVE-2026-1 fixed.'}]})
+    rollup = build_rollup(app(), '2026.4.10', '2026.6.4', [legacy])
+    assert rollup['groups']['security'][0]['text'] == 'Advisory fixed' and rollup['groups']['fixes'][0]['text'] == 'Fixed sync.'
 
 
-@pytest.mark.asyncio
-async def test_local_only_notes_never_reach_gemini(monkeypatch):
-    providers = []
-    async def fake(provider, model, prompt, payload, settings, key):
-        providers.append(provider)
-        return reply()
-    monkeypatch.setattr(intelligence, '_call_model', fake)
-    ha = [Release(id='ha:update.x:2', app_id='drone', version='2', notes='Local notes.')]
-    await build_rollup(app('1'), '1', '2', ha, Settings(classification_provider='gemini', second_opinion=True), gemini_key='k' * 20)
-    assert providers == ['local']
-
-
-@pytest.mark.asyncio
-async def test_model_failure_is_unavailable_and_keeps_image_facts(monkeypatch):
-    monkeypatch.setattr(intelligence, '_call_model', AsyncMock(side_effect=intelligence.LLMUnavailable('Local model HTTP 500')))
-    diff = [{'name': 'Node', 'key': 'NODE_VERSION', 'installed': '20.1', 'latest': '22.0'}]
-    result = await build_rollup(app(), '2026.4.10', '2026.7.2', pending(), Settings(), image_diff=diff)
-    assert result['status'] == 'unavailable' and 'HTTP 500' in result['error']
-    assert result['groups']['under_the_hood']
-
-
-def test_rollup_key_tracks_versions_notes_and_facts():
-    a, p, s = app(), pending(), Settings()
-    key = rollup_key(a, '2026.4.10', '2026.7.2', p, None, None, s)
-    assert key == rollup_key(a, '2026.4.10', '2026.7.2', p, None, None, s)
-    assert key != rollup_key(a, '2026.5.1', '2026.7.2', p, None, None, s)
-    assert key != rollup_key(a, '2026.4.10', '2026.7.3', p, None, None, s)
-    assert key != rollup_key(a, '2026.4.10', '2026.7.2', p[:-1] + [release('2026.7.2', 'Now with notes.')], None, None, s)
-    assert key != rollup_key(a, '2026.4.10', '2026.7.2', p, [{'name': 'PHP'}], None, s)
-    assert key != rollup_key(a, '2026.4.10', '2026.7.2', p, None, None, Settings(local_model='other'))
+def test_rollback_lists_what_older_versions_lack():
+    window = [release('2026.4.8', 'a', [('fix', 'Old fix')]), release('2026.4.10', 'b', [('security', 'Token leak fixed')])]
+    back = build_rollback('2026.4.10', window)
+    assert back['groups']['security'][0]['release'] == '2026.4.10' and back['releases'] == ['2026.4.8', '2026.4.10']
+    assert build_rollback('2026.4.10', [release('2026.4.10', 'b')]) is None
 
 
 def runtime(tmp_path):
     return Runtime(config_dir=tmp_path, disable_scheduler=True, ha_token=None, github_token=None, gemini_key=None)
 
 
-@pytest.mark.asyncio
-async def test_rollup_is_cached_until_installed_or_latest_changes(tmp_path, monkeypatch):
-    manager = Coordinator(runtime(tmp_path))
-    record = app()
-    for r in pending():
-        manager.store.save_release(r)
-    manager.store.save_app(record)
-    call = AsyncMock(return_value=reply(features=[item('New sensors.', '2026.6.4', SENSORS)]))
-    monkeypatch.setattr(intelligence, '_call_model', call)
-    async def ready():
-        return True
-    try:
-        settings = manager.settings().model_copy(update={'ollama_url': 'http://localhost:11434'})
-        await manager.refresh_rollup(record, settings, ready)
-        await manager.refresh_rollup(record, settings, ready)
-        assert call.await_count == 1
-        assert manager.view('drone').rollup['groups']['features'][0]['text'] == 'New sensors.'
-        # A newer release changes "latest": regenerate.
-        manager.store.save_release(release('2026.7.9', 'Fixed a thing.'))
-        record.latest_version = '2026.7.9'
-        manager.store.save_app(record)
-        await manager.refresh_rollup(record, settings, ready)
-        assert call.await_count == 2
-        # Moving the installed version regenerates, and the old rollup stops matching the view.
-        record.installed_version = '2026.6.4'
-        manager.store.save_app(record)
-        assert manager.view('drone').rollup is None
-        await manager.refresh_rollup(record, settings, ready)
-        assert call.await_count == 3
-        assert manager.view('drone').rollup['installed'] == '2026.6.4'
-        assert manager.view('drone').no_notes == ['2026.6.6', '2026.7.2']
-    finally:
-        manager.close()
-
-
-@pytest.mark.asyncio
-async def test_unavailable_rollup_is_retried_not_cached(tmp_path, monkeypatch):
-    manager = Coordinator(runtime(tmp_path))
-    record = app()
-    for r in pending():
-        manager.store.save_release(r)
-    manager.store.save_app(record)
-    call = AsyncMock(return_value=reply())
-    monkeypatch.setattr(intelligence, '_call_model', call)
-    state = {'up': False}
-    async def ready():
-        return state['up']
-    try:
-        await manager.refresh_rollup(record, manager.settings(), ready)
-        call.assert_not_awaited()
-        assert manager.view('drone').rollup['status'] == 'unavailable'
-        state['up'] = True
-        await manager.refresh_rollup(record, manager.settings(), ready)
-        assert manager.view('drone').rollup['status'] == 'ok'
-    finally:
-        manager.close()
 
 
 async def public_resolver(name, port):
@@ -354,26 +256,16 @@ async def test_manifest_diff_drops_lines_that_may_carry_credentials():
     assert changes[1]['added'] == ['"@types/node": "^22.0.0"']
 
 
-@pytest.mark.asyncio
-async def test_latest_only_image_gets_a_rollup_from_its_digest(tmp_path, monkeypatch):
+def test_latest_only_image_gets_a_rollup_from_its_digest(tmp_path):
     manager = Coordinator(runtime(tmp_path))
     record = AppRecord(id='docker:img', name='img', source='docker', image='ghcr.io/o/img:latest', installed_digest='sha256:' + 'a' * 64,
-                       latest_digest='sha256:' + 'b' * 64, detected={'image_diff': [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2', 'latest': '8.3'}]})
+                       latest_digest='sha256:' + 'b' * 64, update_available=True, latest_only=True,
+                       detected={'image_diff': [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2', 'latest': '8.3'}]})
     manager.store.save_app(record)
-    async def ready():
-        return True
     try:
-        await manager.refresh_rollup(record, manager.settings(), ready)
-        rollup = manager.store.get('rollup:docker:img')
-        assert rollup and rollup['result']['status'] == 'ok' and rollup['key']
-        assert rollup['result']['groups']['under_the_hood'][0]['text'].startswith('PHP changes from 8.2 to 8.3')
-        # The read side uses the same digest identity, so the rollup is actually shown.
-        assert manager.view('docker:img').rollup == rollup['result']
-        # A different target digest is a different rollup key.
-        key = rollup['key']
-        record.latest_digest = 'sha256:' + 'c' * 64
-        await manager.refresh_rollup(record, manager.settings(), ready)
-        assert manager.store.get('rollup:docker:img')['key'] != key
+        rollup = manager.view('docker:img').rollup
+        assert rollup and rollup['status'] == 'ok' and rollup['installed'] == 'sha256:' + 'a' * 64
+        assert rollup['groups']['under_the_hood'][0]['text'].startswith('PHP changes from 8.2 to 8.3')
     finally:
         manager.close()
 

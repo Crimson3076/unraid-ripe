@@ -1,47 +1,35 @@
 import json
 from unittest.mock import AsyncMock
-import httpx
 import pytest
 from ripe.models import AppRecord, Profile, Release, Settings
-from ripe.intelligence import (classify_release, analyze_applicability, sanitize_profile,
-                               has_evidence, public_payload, local_model_url)
-from ripe.intelligence.evidence import (Classification, Applicability, verify_classification,
-                                       keyword_warnings, verify_applicability)
-from ripe.intelligence.service import LLMUnavailable, chunks
+from ripe.intelligence import (classify_release, analyze_applicability, analyze_app_applicability, sanitize_profile,
+                               public_payload, local_model_url)
+from ripe.intelligence.evidence import AppliesBatch, LabelBatch, verify_applicability, verify_labels
+from ripe.intelligence.notes import segment
+from ripe.intelligence.service import LLMUnavailable, build_classification
 
 NOTES = ('Removed filesystem.roms_folder. RomM refuses to start if this key is set.\n'
          'CORS now defaults to same-origin; configure allowed origins for browser clients on other origins.\n'
          'This is not a breaking change for other users; no migration is needed.\n'
          'Fixed a search bug.')
+DEFAULT = {1: 'breaking', 2: 'breaking', 3: 'skip', 4: 'fix'}
 
 
-def classification(**overrides):
-    result = {
-        'summary': 'RomM refuses to start when the removed setting remains.',
-        'summary_evidence': 'RomM refuses to start if this key is set.',
-        'tags': ['breaking', 'bugfix'],
-        'tag_evidence': {'breaking': 'Removed filesystem.roms_folder. RomM refuses to start if this key is set.',
-                         'bugfix': 'Fixed a search bug.'},
-        'security': [],
-        'breaking': [
-            {'description': 'Removed roms_folder can stop startup.',
-             'action_needed': 'Remove filesystem.roms_folder.',
-             'evidence': 'Removed filesystem.roms_folder. RomM refuses to start if this key is set.'},
-            {'description': 'Cross-origin browser clients require allowed origins.',
-             'action_needed': 'Configure allowed origins for cross-origin clients.',
-             'evidence': 'CORS now defaults to same-origin; configure allowed origins for browser clients on other origins.'}],
-        'migration': [], 'big_features': [],
-        'keyword_hits_addressed': [
-            {'term': 'Removed', 'quote': 'Removed filesystem.roms_folder. RomM refuses to start if this key is set.',
-             'matters': True, 'why': 'This setting now prevents startup.'},
-            {'term': 'breaking', 'quote': 'This is not a breaking change for other users; no migration is needed.',
-             'matters': False, 'why': 'The statement negates a breaking change for other users.'},
-            {'term': 'migration', 'quote': 'This is not a breaking change for other users; no migration is needed.',
-             'matters': False, 'why': 'No migration needed.'}],
-        'confidence': 'high',
-    }
-    result.update(overrides)
-    return result
+def labels(categories=None, **overrides):
+    """A valid label-v1 answer for NOTES (ids 1-4)."""
+    categories = categories or DEFAULT
+    texts = {1: 'Removed roms_folder can stop startup.', 2: 'Cross-origin browser clients need allowed origins.',
+             3: '', 4: 'Search bug fixed.'}
+    items = [{'id': i, 'category': c, 'text': texts.get(i, 'x'), 'severity': 'none', 'notable': False}
+             for i, c in categories.items()]
+    for item in items:
+        item.update(overrides.get(item['id'], {}))
+    return json.dumps({'items': items})
+
+
+# Kept for other test modules that import it.
+def classification(**_):
+    return json.loads(labels())
 
 
 def app(profile=None):
@@ -50,40 +38,270 @@ def app(profile=None):
                          notes='No browser clients on other origins'))
 
 
-def release():
-    return Release(id='github:rommapp/romm:5.3.0', app_id='romm', version='5.3.0', notes=NOTES)
+def release(notes=NOTES):
+    return Release(id='github:rommapp/romm:5.3.0', app_id='romm', version='5.3.0', notes=notes)
 
 
-def test_evidence_normalization_and_fabricated_items_removed():
-    model = Classification.model_validate(classification(
-        summary='Unsafe made-up claim', summary_evidence='Made-up evidence',
-        security=[{'description':'CVE fixed','severity':'critical','requires':'none','evidence':'CVE-FAKE'}],
-        tags=['security','bugfix'], tag_evidence={'security':'CVE-FAKE','bugfix':'FIXED   A SEARCH BUG.'}))
-    result, dropped = verify_classification(model, NOTES)
-    assert not result['summary']
-    assert not result['security']
-    assert result['tags'] == ['bugfix']
-    assert {'summary','security[0]','tag:security'} <= set(dropped)
-    assert has_evidence('romm REFUSES\n to start', NOTES)
-    assert not has_evidence('  ', NOTES)
+# --- preprocessing --------------------------------------------------------------------------------
+
+def test_segment_keeps_exact_substrings_and_drops_noise():
+    notes = ("## What's Changed\n### Breaking Changes\n"
+             "* Removed `roms_folder`; RomM refuses to start if set by @dev in https://github.com/a/b/pull/12\n"
+             "### Features\n* **Scanner**: multi-disc support (#1220)\n"
+             "* chore(deps): bump vite from 5.1.0 to 5.1.4 by @dependabot[bot] in https://github.com/a/b/pull/1\n"
+             "* ci: fix workflow\n* Fixes CVE-2025-12345 in uploads\n"
+             "## New Contributors\n* @x made their first contribution in https://github.com/a/b/pull/3\n"
+             "**Full Changelog**: https://github.com/a/b/compare/v1...v2\n```\nfoo: bar baz qux\n```\n")
+    items = segment(notes)
+    assert [i.text for i in items] == ['Removed `roms_folder`; RomM refuses to start if set',
+                                       '**Scanner**: multi-disc support',
+                                       'chore(deps): bump vite from 5.1.0 to 5.1.4', 'ci: fix workflow',
+                                       'Fixes CVE-2025-12345 in uploads']
+    assert all(i.text in notes for i in items)
+    assert [i.auto for i in items] == [None, None, 'under_the_hood', 'skip', 'security']
+    assert items[0].risky and not items[1].risky
+    assert items[4].advisory == ['CVE-2025-12345']
 
 
-def test_negated_migration_does_not_invent_tags_but_unaddressed_keyword_warns():
-    notes = 'No migration is needed. This is not a breaking change. Security review required.'
-    data = classification(summary='', summary_evidence='', tags=[], tag_evidence={}, breaking=[],
-        keyword_hits_addressed=[{'term':'migration','quote':'No migration is needed.','matters':False,'why':'Negated.'},
-                                {'term':'breaking','quote':'This is not a breaking change.','matters':False,'why':'Negated.'}])
-    result, _ = verify_classification(Classification.model_validate(data), notes)
-    assert result['tags'] == []
-    assert {w['term'] for w in result['keyword_warnings']} == {'security','required'}
+def test_negated_breaking_wording_is_not_risky():
+    items = segment('This is not a breaking change.\nThis is a breaking change for plugins.\nfeat!: drop Python 3.9 support')
+    assert [i.risky for i in items] == [False, True, True]
 
 
-def test_keyword_coverage_checks_each_occurrence_and_topic():
-    notes = 'No migration is needed. Security was reviewed. Migration is required for old installs.'
-    addressed = [{'term':'migration','quote':'No migration is needed. Security was reviewed.','matters':False,'why':'No migration.'}]
-    warnings = keyword_warnings(notes, addressed)
-    assert {item['term'] for item in warnings} == {'security','migration','required'}
+# --- labelling ------------------------------------------------------------------------------------
 
+@pytest.mark.asyncio
+async def test_labels_become_evidence_backed_classification(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(return_value=labels())
+    monkeypatch.setattr(service, '_call_model', call)
+    logs = []
+    result = (await classify_release(release(), app(), Settings(), log_call=logs.append)).classification
+    assert result['status'] == 'ok' and result['tags'] == ['breaking', 'bugfix']
+    assert [b['evidence'] for b in result['breaking']] == NOTES.split('\n')[:2]
+    assert result['summary'] == 'Removed roms_folder can stop startup.'
+    assert result['summary_evidence'] in NOTES
+    assert result['keyword_warnings'] == []  # "not a breaking change" is negated, "must"/"required" never warn
+    assert logs[0]['prompt_version'] == 'label-v1' and logs[0]['evidence_passed']
+    # A JSON schema constrains local decoding.
+    assert call.call_args.args[6]['properties']['items']['type'] == 'array'
+
+
+@pytest.mark.asyncio
+async def test_model_never_sees_rule_labelled_lines_and_all_rule_notes_skip_the_model(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(return_value=json.dumps({'items': []}))
+    monkeypatch.setattr(service, '_call_model', call)
+    notes = '* Bump axios from 1.6.0 to 1.7.2\n* ci: run tests on arm64\n* Fixes CVE-2026-1111 in the login form'
+    result = (await classify_release(release(notes), app(), Settings())).classification
+    assert call.await_count == 0
+    assert result['tags'] == ['security'] and result['security'][0]['evidence'] == 'Fixes CVE-2026-1111 in the login form'
+    assert result['provider'] == 'rules'
+
+
+def test_advisory_wins_over_model_and_unknown_or_repeated_ids_are_dropped():
+    items = segment('Fixed CVE-2026-1234 in parser\nTweaked a label colour')
+    batch = LabelBatch.model_validate({'items': [
+        {'id': 1, 'category': 'fix', 'text': 'Parser fix', 'severity': 'none', 'notable': False},
+        {'id': 2, 'category': 'fix', 'text': 'Label tweak', 'severity': 'none', 'notable': False},
+        {'id': 2, 'category': 'security', 'text': 'x', 'severity': 'high', 'notable': False},
+        {'id': 9, 'category': 'security', 'text': 'invented', 'severity': 'critical', 'notable': False}]})
+    found, dropped = verify_labels(batch, {1, 2})
+    assert dropped == ['duplicate_id:2', 'unknown_id:9']
+    result = build_classification(items, found)
+    assert [s['evidence'] for s in result['security']] == ['Fixed CVE-2026-1234 in parser']
+    assert result['tags'] == ['security', 'bugfix']
+
+
+def test_breaking_line_labelled_harmless_warns_but_must_and_required_do_not():
+    items = segment('### Breaking changes\n* The API path moved to /v2\n### Fixes\n* You must restart after login fixes; required for SSO')
+    result = build_classification(items, {1: {'category': 'fix', 'text': 'API moved', 'severity': 'none', 'notable': False},
+                                          2: {'category': 'fix', 'text': 'Login fix', 'severity': 'none', 'notable': False}})
+    assert [w['quote'] for w in result['keyword_warnings']] == ['The API path moved to /v2']
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_retries_once_then_unknown_and_logs(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(return_value='not JSON')
+    monkeypatch.setattr(service, '_call_model', call)
+    logs = []
+    result = await classify_release(release(), app(), Settings(), log_call=logs.append)
+    assert call.await_count == 2
+    assert result.classification['status'] == 'unknown'
+    assert [x['retry'] for x in logs] == [0, 1]
+    assert all(x['outcome'] == 'invalid_json' for x in logs)
+
+
+@pytest.mark.asyncio
+async def test_one_bad_batch_leaves_only_its_lines_unlabelled(monkeypatch):
+    from ripe.intelligence import service, notes as notes_mod
+    monkeypatch.setattr(service, 'batches', lambda items: [[i] for i in items if i.auto is None])
+    call = AsyncMock(side_effect=['bad', 'bad', json.dumps({'items': [{'id': 2, 'category': 'fix', 'text': 'Search fixed', 'severity': 'none', 'notable': False}]})])
+    monkeypatch.setattr(service, '_call_model', call)
+    result = (await classify_release(release('Removed the legacy importer entirely\nFixed a search bug here'), app(), Settings())).classification
+    assert result['status'] == 'ok' and result['unlabelled'] == 1 and result['confidence'] == 'low'
+    assert 'unlabelled' in result['provider_errors'][-1]
+
+
+@pytest.mark.asyncio
+async def test_gemini_rate_limit_falls_back_local_and_sends_only_public_items(monkeypatch):
+    from ripe.intelligence import service
+    payloads = []
+    async def fake(provider, model, prompt, payload, settings, key, schema=None):
+        payloads.append((provider, payload))
+        if provider == 'gemini':
+            raise LLMUnavailable('Gemini HTTP 429')
+        return labels()
+    monkeypatch.setattr(service, '_call_model', fake)
+    result = await classify_release(release(), app(), Settings(classification_provider='gemini'), gemini_key='x' * 20)
+    assert result.classification['provider'] == 'local'
+    assert result.classification['provider_errors'] == ['gemini: Gemini HTTP 429']
+    assert [x[0] for x in payloads] == ['gemini', 'local']
+    assert all(set(x[1]) == {'app', 'version', 'items'} for x in payloads)
+    assert all('roms_folder": "roms' not in json.dumps(x[1]) and 'No browser clients' not in json.dumps(x[1]) for x in payloads)
+
+
+@pytest.mark.asyncio
+async def test_cached_release_makes_no_new_model_call(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(return_value=labels())
+    monkeypatch.setattr(service, '_call_model', call)
+    first = await classify_release(release(), app(), Settings())
+    second = await classify_release(first, app(), Settings())
+    assert second is first and call.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_second_opinion_disagreement_keeps_the_riskier_label(monkeypatch):
+    from ripe.intelligence import service
+    calm = labels({1: 'fix', 2: 'fix', 3: 'skip', 4: 'fix'})
+    monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=[calm, labels()]))
+    result = await classify_release(release(), app(), Settings(second_opinion=True), gemini_key='secret-key')
+    assert result.model_disagreement
+    assert len(result.classification['breaking']) == 2
+    assert len(result.classification['provenance']) == 2
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_notes_never_go_to_gemini_even_with_public_looking_url(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(return_value=labels())
+    monkeypatch.setattr(service, '_call_model', call)
+    r = release().model_copy(update={'id': 'ha:update.private_app:5.3.0', 'source_url': 'https://github.com/public/repo'})
+    result = await classify_release(r, app(), Settings(classification_provider='gemini', second_opinion=True), gemini_key='not-used')
+    assert call.await_count == 1 and call.call_args.args[0] == 'local'
+    assert result.classification['provider'] == 'local'
+    assert 'local-source' in result.classification['provider_errors'][0]
+
+
+@pytest.mark.asyncio
+async def test_unknown_classification_can_retry_after_endpoint_recovers(monkeypatch):
+    from ripe.intelligence import service
+    call = AsyncMock(side_effect=[LLMUnavailable('Local model HTTP 503'), labels()])
+    monkeypatch.setattr(service, '_call_model', call)
+    first = await classify_release(release(), app(), Settings())
+    assert first.classification['status'] == 'unknown'
+    second = await classify_release(first, app(), Settings())
+    assert second.classification['status'] == 'ok' and call.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_gemini_is_skipped_without_call_records(monkeypatch):
+    from ripe.intelligence import service
+    providers = []
+    async def fake(provider, model, prompt, payload, settings, key, schema=None):
+        providers.append(provider)
+        return labels()
+    monkeypatch.setattr(service, '_call_model', fake)
+    for settings in (Settings(second_opinion=True), Settings(classification_provider='gemini')):
+        providers.clear()
+        logs = []
+        result = await classify_release(release(), app(), settings, log_call=logs.append)
+        assert providers == ['local'] and {x['provider'] for x in logs} == {'local'}
+        assert result.classification['status'] == 'ok' and not result.model_disagreement
+        assert len(result.classification['provenance']) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_call_uses_small_context_keep_alive_and_schema(monkeypatch):
+    from ripe.intelligence import service
+    sent = {}
+    class Response:
+        status_code = 200
+        def json(self):
+            return {'message': {'content': labels()}}
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, json):
+            sent.update(json)
+            return Response()
+    monkeypatch.setattr(service.httpx, 'AsyncClient', Client)
+    settings = Settings(ollama_url='http://10.0.0.5:11434', local_context=4096, local_keep_alive='0')
+    await classify_release(release(), app(), settings)
+    assert sent['options']['num_ctx'] == 4096 and sent['keep_alive'] == '0'
+    assert isinstance(sent['format'], dict) and sent['format']['additionalProperties'] is False
+
+
+# --- applicability --------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_romm_removal_applies_and_cors_does_not_in_one_call(monkeypatch):
+    from ripe.intelligence import service
+    answer = json.dumps({'items': [
+        {'id': 1, 'status': 'applies', 'reason': "Won't start until roms_folder is removed.", 'profile_evidence': '"roms_folder": "roms"'},
+        {'id': 2, 'status': 'does_not_apply', 'reason': 'There are no cross-origin browser clients.',
+         'profile_evidence': 'No browser clients on other origins'}]})
+    call = AsyncMock(side_effect=[labels(), answer])
+    monkeypatch.setattr(service, '_call_model', call)
+    logs = []
+    classified = await classify_release(release(), app(), Settings(), log_call=logs.append)
+    analyzed = await analyze_applicability(classified, app(), Settings(), log_call=logs.append)
+    assert [a['status'] for a in analyzed.applicability] == ['applies', 'does_not_apply']
+    assert all(a['verified'] and a['evidence'] in NOTES for a in analyzed.applicability)
+    assert logs[1]['prompt_version'] == 'applicability-v2' and call.call_args_list[1].args[0] == 'local'
+
+
+@pytest.mark.asyncio
+async def test_applicability_batches_all_releases_of_an_app_into_one_call(monkeypatch):
+    from ripe.intelligence import service
+    first = release().model_copy(update={'classification': {'status': 'ok', 'breaking': [{'description': 'a', 'evidence': 'A'}], 'security': [], 'migration': []}})
+    second = release().model_copy(update={'id': 'github:rommapp/romm:5.4.0', 'version': '5.4.0',
+        'classification': {'status': 'ok', 'security': [{'description': 'b', 'evidence': 'B'}], 'breaking': [], 'migration': []}})
+    call = AsyncMock(return_value=json.dumps({'items': [{'id': 1, 'status': 'applies', 'reason': 'x', 'profile_evidence': ''},
+                                                        {'id': 2, 'status': 'applies', 'reason': 'y', 'profile_evidence': ''}]}))
+    monkeypatch.setattr(service, '_call_model', call)
+    result = await analyze_app_applicability(app(), [first, second], Settings())
+    assert call.await_count == 1
+    assert result[first.id][0]['kind'] == 'breaking' and result[second.id][0]['kind'] == 'security'
+
+
+def test_exclusion_without_real_profile_quote_or_repeated_ids_fail_closed():
+    refs = {1: ('r', 'breaking', 0, 'quote'), 2: ('r', 'security', 0, 'other')}
+    batch = AppliesBatch.model_validate({'items': [
+        {'id': 1, 'status': 'does_not_apply', 'reason': 'Safe.', 'profile_evidence': 'invented key'},
+        {'id': 2, 'status': 'does_not_apply', 'reason': 'Safe.', 'profile_evidence': 'roms'},
+        {'id': 2, 'status': 'does_not_apply', 'reason': 'Safe.', 'profile_evidence': 'roms'},
+        {'id': 7, 'status': 'does_not_apply', 'reason': 'Safe.', 'profile_evidence': 'roms'}]})
+    result, dropped = verify_applicability(batch, refs, '{"roms_folder": "roms"}')
+    assert result == {}
+    assert dropped == ['profile_evidence:1', 'duplicate_id:2', 'unknown_id:7']
+
+
+@pytest.mark.asyncio
+async def test_missing_local_model_is_conservative(monkeypatch):
+    from ripe.intelligence import service
+    import httpx
+    monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=httpx.ConnectError('offline')))
+    r = release().model_copy(update={'classification': {'status': 'ok', 'breaking': [{'description': 'a', 'evidence': 'A'}]}})
+    analyzed = await analyze_applicability(r, app(), Settings())
+    assert analyzed.applicability == [{'kind': 'breaking', 'index': 0, 'status': 'applies', 'reason': '', 'evidence': '',
+                                       'profile_evidence': '', 'verified': False}]
+
+
+# --- privacy (unchanged behaviour) ----------------------------------------------------------------
 
 def test_profile_secrets_and_private_addresses_removed_but_relevant_keys_kept(monkeypatch):
     monkeypatch.setenv('HA_TOKEN', 'this-is-a-long-secret-token')
@@ -119,168 +337,12 @@ def test_public_or_credentialed_endpoint_for_profiles_rejected(url):
         local_model_url(url)
 
 
-@pytest.mark.asyncio
-async def test_romm_52_to_54_removal_applies_cors_does_not(monkeypatch):
-    from ripe.intelligence import service
-    responses = [json.dumps(classification()), json.dumps({'items':[
-        {'kind':'breaking','index':0,'status':'applies','reason':"Won't start until roms_folder is removed.",
-         'evidence':'RomM refuses to start if this key is set.', 'profile_evidence':'"roms_folder": "roms"'},
-        {'kind':'breaking','index':1,'status':'does_not_apply','reason':'There are no cross-origin browser clients.',
-         'evidence':'CORS now defaults to same-origin; configure allowed origins for browser clients on other origins.',
-         'profile_evidence':'No browser clients on other origins'}]})]
-    call = AsyncMock(side_effect=responses)
-    monkeypatch.setattr(service, '_call_model', call)
-    logs = []
-    classified = await classify_release(release(), app(), Settings(), log_call=logs.append)
-    analyzed = await analyze_applicability(classified, app(), Settings(), log_call=logs.append)
-    assert analyzed.applicability[0]['status'] == 'applies'
-    assert "Won't start" in analyzed.applicability[0]['reason']
-    assert analyzed.applicability[1]['status'] == 'does_not_apply'
-    assert all(item['verified'] for item in analyzed.applicability)
-    assert all(log['evidence_passed'] for log in logs)
-    assert logs[0]['prompt_version'] == 'classification-v1'
-    assert logs[1]['prompt_version'] == 'applicability-v1'
-    assert call.call_args_list[1].args[0] == 'local'
-
-
-@pytest.mark.asyncio
-async def test_invalid_json_retries_once_unknown_and_logs(monkeypatch):
-    from ripe.intelligence import service
-    call = AsyncMock(return_value='not JSON')
-    monkeypatch.setattr(service, '_call_model', call)
-    logs = []
-    result = await classify_release(release(), app(), Settings(), log_call=logs.append)
-    assert call.await_count == 2
-    assert result.classification['status'] == 'unknown'
-    assert [x['retry'] for x in logs] == [0,1]
-    assert all(x['outcome'] == 'invalid_json' for x in logs)
-
-
-@pytest.mark.asyncio
-async def test_gemini_rate_limit_falls_back_local_and_never_sends_profile(monkeypatch):
-    from ripe.intelligence import service
-    payloads = []
-    async def fake(provider, model, prompt, payload, settings, key):
-        payloads.append((provider, payload))
-        if provider == 'gemini':
-            raise LLMUnavailable('Gemini HTTP 429')
-        return json.dumps(classification())
-    monkeypatch.setattr(service, '_call_model', fake)
-    result = await classify_release(release(), app(), Settings(classification_provider='gemini'), gemini_key='x'*20)
-    assert result.classification['provider'] == 'local'
-    assert result.classification['provider_errors'] == ['gemini: Gemini HTTP 429']
-    assert [x[0] for x in payloads] == ['gemini','local']
-    assert all(set(x[1]) == {'app','version','public_release_notes'} for x in payloads)
-    assert all('profile' not in json.dumps(x[1]) for x in payloads)
-
-
-@pytest.mark.asyncio
-async def test_cached_release_makes_no_new_model_call(monkeypatch):
-    from ripe.intelligence import service
-    call = AsyncMock(return_value=json.dumps(classification()))
-    monkeypatch.setattr(service, '_call_model', call)
-    first = await classify_release(release(), app(), Settings())
-    second = await classify_release(first, app(), Settings())
-    assert second is first
-    assert call.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_second_opinion_disagreement_retains_evidenced_risks(monkeypatch):
-    from ripe.intelligence import service
-    empty = classification(summary='', summary_evidence='', tags=['bugfix'],
-                           tag_evidence={'bugfix':'Fixed a search bug.'}, breaking=[])
-    monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=[json.dumps(empty), json.dumps(classification())]))
-    result = await classify_release(release(), app(), Settings(second_opinion=True), gemini_key='secret-key')
-    assert result.model_disagreement
-    assert result.classification['tags'] == ['bugfix','breaking']
-    assert result.classification['breaking']
-    assert len(result.classification['provenance']) == 2
-
-
-def test_invalid_or_missing_profile_evidence_cannot_dismiss_risk():
-    classified, _ = verify_classification(Classification.model_validate(classification()), NOTES)
-    model = Applicability.model_validate({'items':[
-        {'kind':'breaking','index':0,'status':'does_not_apply','reason':'Safe, I guess.',
-         'evidence':'RomM refuses to start if this key is set.','profile_evidence':'roms_folder absent'}]})
-    result, dropped = verify_applicability(model, classified, NOTES, json.dumps({'roms_folder':'roms'}))
-    assert result[0]['status'] == 'applies'
-    assert not result[0]['verified']
-    assert not result[0]['reason']
-    assert result[1]['status'] == 'applies'
-    assert dropped
-
-
-def test_duplicate_applicability_indices_fail_closed():
-    classified, _ = verify_classification(Classification.model_validate(classification()), NOTES)
-    item = {'kind':'breaking','index':0,'status':'does_not_apply','reason':'No key.',
-            'evidence':'RomM refuses to start if this key is set.','profile_evidence':'roms_folder absent'}
-    model = Applicability.model_validate({'items':[item,item]})
-    result, dropped = verify_applicability(model, classified, NOTES, 'roms_folder absent')
-    assert result[0]['status'] == 'applies'
-    assert not result[0]['verified']
-    assert dropped
-
-
-@pytest.mark.asyncio
-async def test_missing_local_model_is_conservative_and_not_a_fake_claim(monkeypatch):
-    from ripe.intelligence import service
-    classified, _ = verify_classification(Classification.model_validate(classification()), NOTES)
-    r = release().model_copy(update={'classification':classified})
-    monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=httpx.ConnectError('offline')))
-    result = await analyze_applicability(r, app(), Settings())
-    assert all(item['status'] == 'applies' and not item['verified'] and not item['reason'] for item in result.applicability)
-
-
-def test_long_note_chunking_keeps_content():
-    text = ('One public release paragraph.\n' * 1500).strip()
-    parts = chunks(text)
-    assert len(parts) > 1
-    assert all(len(part) <= 12000 for part in parts)
-    assert ''.join(text.split()) == ''.join(''.join(parts).split())
-
-
-@pytest.mark.asyncio
-async def test_home_assistant_notes_never_go_to_gemini_even_with_public_looking_url(monkeypatch):
-    from ripe.intelligence import service
-    call = AsyncMock(return_value=json.dumps(classification()))
-    monkeypatch.setattr(service, '_call_model', call)
-    r = release().model_copy(update={'id':'ha:update.private_app:5.3.0', 'source_url':'https://github.com/public/repo'})
-    result = await classify_release(r, app(), Settings(classification_provider='gemini', second_opinion=True), gemini_key='not-used')
-    assert call.await_count == 1
-    assert call.call_args.args[0] == 'local'
-    assert result.classification['provider'] == 'local'
-    assert 'local-source' in result.classification['provider_errors'][0]
-
-
 def test_free_text_camel_case_credentials_and_connection_strings_are_redacted():
     from ripe.intelligence.privacy import redact_text
     for text, secret in [('auth_token=abcdefg','abcdefg'), ('accessToken=abc123','abc123'),
                          ('apiKey: foo','foo'), ('redis://user:secret@server:6379','secret'),
                          ('{"apiKey": "abc123"}', 'abc123'), ('Bearer abcdefg', 'abcdefg')]:
         assert secret not in redact_text(text, private=True)
-
-
-@pytest.mark.asyncio
-async def test_unknown_classification_can_retry_after_endpoint_recovers(monkeypatch):
-    from ripe.intelligence import service
-    call = AsyncMock(side_effect=[LLMUnavailable('Local model HTTP 503'), json.dumps(classification())])
-    monkeypatch.setattr(service, '_call_model', call)
-    first = await classify_release(release(), app(), Settings())
-    assert first.classification['status'] == 'unknown'
-    second = await classify_release(first, app(), Settings())
-    assert second.classification['status'] == 'ok'
-    assert call.await_count == 2
-
-
-def test_repeated_unknown_applicability_indices_cannot_add_invalid_records():
-    classified, _ = verify_classification(Classification.model_validate(classification()), NOTES)
-    item = {'kind':'breaking','index':99,'status':'does_not_apply','reason':'Safe.',
-            'evidence':'RomM refuses to start if this key is set.','profile_evidence':'roms_folder absent'}
-    result, dropped = verify_applicability(Applicability.model_validate({'items':[item,item]}), classified, NOTES, 'roms_folder absent')
-    assert len(result) == 2
-    assert all(isinstance(entry, dict) and entry['status'] == 'applies' for entry in result)
-    assert len(dropped) == 2
 
 
 @pytest.mark.parametrize('name', ['passwordHash','tokenValue','secretValue','clientCredential',
@@ -292,37 +354,16 @@ def test_sensitive_key_names_are_removed_even_with_prefixes_and_suffixes(name):
              'nested':[{name:'sensitive-value','enabled':True}]}
     sanitized = sanitize_value(value)
     assert sanitized['filesystem']['roms_folder'] == 'roms'
-    assert sanitized['keyboard'] == 'us'
-    assert sanitized['monkey'] == 'keep'
+    assert sanitized['keyboard'] == 'us' and sanitized['monkey'] == 'keep'
     assert sanitized['nested'] == [{'enabled':True}]
     assert 'sensitive-value' not in json.dumps(sanitized)
 
 
-def test_applicability_prompt_digest_tracks_actual_prompt_content(monkeypatch):
+def test_prompt_digest_tracks_actual_prompt_content(monkeypatch):
     from ripe.intelligence import service, prompt_digest
-    first = prompt_digest('applicability-v1')
+    first = prompt_digest('applicability-v2')
     original = service._prompt
     monkeypatch.setattr(service, '_prompt', lambda name: original(name) + '\nEdited instructions.')
-    assert prompt_digest('applicability-v1') != first
-    assert len(first) == 64
+    assert prompt_digest('applicability-v2') != first and len(first) == 64
     with pytest.raises(ValueError):
         prompt_digest('../../secret')
-
-
-@pytest.mark.asyncio
-async def test_unconfigured_gemini_is_skipped_without_call_records(monkeypatch):
-    from ripe.intelligence import service
-    providers = []
-    async def fake(provider, model, prompt, payload, settings, key):
-        providers.append(provider)
-        return json.dumps(classification())
-    monkeypatch.setattr(service, '_call_model', fake)
-    for settings in (Settings(second_opinion=True), Settings(classification_provider='gemini')):
-        providers.clear()
-        logs = []
-        result = await classify_release(release(), app(), settings, log_call=logs.append)
-        assert providers == ['local']
-        assert {x['provider'] for x in logs} == {'local'}
-        assert result.classification['status'] == 'ok'
-        assert not result.model_disagreement
-        assert len(result.classification['provenance']) == 1

@@ -31,7 +31,7 @@ async def test_public_release_cache_shared_and_installed_version_moves_history(t
         return True
     async def classify(release,app,settings,**kwargs):
         calls.append(release.id)
-        return release.model_copy(update={'classification':{'status':'ok','tags':['bugfix'],'tag_evidence':{'bugfix':'Fixed an error when saving very large files.'}},'classification_key':classification_key(release,app,settings)})
+        return release.model_copy(update={'classification':{'status':'ok','items':[],'tags':['bugfix'],'tag_evidence':{'bugfix':'Fixed an error when saving very large files.'}},'classification_key':classification_key(release,app,settings)})
     monkeypatch.setattr(service,'collect',collect)
     monkeypatch.setattr(service,'classify_release',classify)
     monkeypatch.setattr(manager,'local_ready',ready)
@@ -55,7 +55,7 @@ async def test_profile_edit_during_inference_cannot_restore_old_exclusion(tmp_pa
     manager=Coordinator(runtime(tmp_path))
     app,release=inventory()
     app.profile=Profile(config={'enabled':False})
-    release.classification={'status':'ok','tags':['breaking'],'breaking':[{'description':'Feature removed','evidence':'Fixed an error when saving very large files.'}]}
+    release.classification={'status':'ok','items':[],'tags':['breaking'],'breaking':[{'description':'Feature removed','evidence':'Fixed an error when saving very large files.'}]}
     release.classification_key=classification_key(release,app,manager.settings())
     manager.store.save_app(app)
     manager.store.save_release(release)
@@ -64,12 +64,12 @@ async def test_profile_edit_during_inference_cannot_restore_old_exclusion(tmp_pa
         return [app],[release],[]
     async def ready(*args):
         return True
-    async def analyze(release,app,settings,**kwargs):
+    async def analyze(app,releases,settings,**kwargs):
         started.set()
         await finish.wait()
-        return release.model_copy(update={'applicability':[{'kind':'breaking','index':0,'status':'does_not_apply','verified':True,'reason':'Old disabled feature','evidence':'Fixed an error when saving very large files.','profile_evidence':'false'}]})
+        return {r.id:[{'kind':'breaking','index':0,'status':'does_not_apply','verified':True,'reason':'Old disabled feature','evidence':'Fixed an error when saving very large files.','profile_evidence':'false'}] for r in releases}
     monkeypatch.setattr(service,'collect',collect)
-    monkeypatch.setattr(service,'analyze_applicability',analyze)
+    monkeypatch.setattr(service,'analyze_app_applicability',analyze)
     monkeypatch.setattr(manager,'local_ready',ready)
     task=asyncio.create_task(manager.poll())
     try:
@@ -133,12 +133,12 @@ async def _run(tmp_path,monkeypatch,apps,releases):
         return True
     async def classify(release,app,settings,**kwargs):
         calls.append((app.id,release.version))
-        return release.model_copy(update={'classification':{'status':'ok','tags':['bugfix'],'tag_evidence':{}},'classification_key':classification_key(release,app,settings)})
-    async def applic(release,app,settings,**kwargs):
-        return release
+        return release.model_copy(update={'classification':{'status':'ok','items':[],'tags':['bugfix'],'tag_evidence':{}},'classification_key':classification_key(release,app,settings)})
+    async def applic(app,releases,settings,**kwargs):
+        return {r.id:conservative_applicability(r.classification) for r in releases}
     monkeypatch.setattr(service,'collect',collect)
     monkeypatch.setattr(service,'classify_release',classify)
-    monkeypatch.setattr(service,'analyze_applicability',applic)
+    monkeypatch.setattr(service,'analyze_app_applicability',applic)
     monkeypatch.setattr(manager,'local_ready',ready)
     try:
         await manager.poll()
@@ -204,13 +204,13 @@ async def test_prereleases_do_not_consume_the_analysis_cap(tmp_path,monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_short_security_notes_keep_keyword_warnings(tmp_path,monkeypatch):
+async def test_short_advisory_notes_are_not_skipped_as_trivial(tmp_path,monkeypatch):
     app,releases=_many(2)
     releases[0].notes='Fix CVE-2026-1234'
     releases[1].notes='Small fix'
     calls,stored=await _run(tmp_path,monkeypatch,[app],releases)
-    assert calls==[]
-    assert stored['1.1.0'].classification['keyword_warnings']
+    assert calls==[('big','1.1.0')]
+    assert stored['1.2.0'].classification['skipped']=='no notes'
 
 
 @pytest.mark.asyncio
@@ -222,12 +222,12 @@ async def test_stale_exclusions_reset_outside_the_analysis_cap(tmp_path,monkeypa
     async def ready(*args):
         return True
     async def classify(release,app,settings,**kwargs):
-        return release.model_copy(update={'classification':{'status':'ok','tags':['security'],'tag_evidence':{}},'classification_key':classification_key(release,app,settings)})
-    async def applic(release,app,settings,**kwargs):
-        return release
+        return release.model_copy(update={'classification':{'status':'ok','items':[],'tags':['security'],'tag_evidence':{},'security':[{'description':'x','evidence':'Fixed a crash'}]},'classification_key':classification_key(release,app,settings)})
+    async def applic(app,releases,settings,**kwargs):
+        return {r.id:conservative_applicability(r.classification) for r in releases}
     monkeypatch.setattr(service,'collect',collect)
     monkeypatch.setattr(service,'classify_release',classify)
-    monkeypatch.setattr(service,'analyze_applicability',applic)
+    monkeypatch.setattr(service,'analyze_app_applicability',applic)
     monkeypatch.setattr(manager,'local_ready',ready)
     try:
         await manager.poll()
@@ -254,32 +254,40 @@ async def test_unknown_installed_version_never_classifies_beyond_the_newest_thre
 
 
 @pytest.mark.asyncio
-async def test_rollback_summary_sends_only_the_three_releases_at_or_below_installed(tmp_path,monkeypatch):
+async def test_rollback_labels_only_the_three_releases_at_or_below_installed(tmp_path,monkeypatch):
     app,releases=_many(12,installed='1.8.0')
-    sent=[]
-    async def fake_rollup(app_,installed,latest,pending,settings,**kwargs):
-        sent.append((kwargs.get('prompt'),[r.version for r in pending]))
-        return {'status':'ok','installed':installed,'latest':latest,'releases':[r.version for r in pending],'groups':{},'headline':'x','prompt_version':kwargs.get('prompt')}
-    monkeypatch.setattr(service,'build_rollup',fake_rollup)
-    await _run(tmp_path,monkeypatch,[app],releases)
-    rollback=[versions for prompt,versions in sent if prompt=='rollback-v1']
-    assert rollback==[['1.6.0','1.7.0','1.8.0']]
-    assert all(v not in rollback[0] for v in ('1.1.0','1.5.0','1.9.0'))
+    calls,_=await _run(tmp_path,monkeypatch,[app],releases)
+    assert calls[-3:]==[('big','1.6.0'),('big','1.7.0'),('big','1.8.0')]
+    assert all(v not in [c for _,c in calls] for v in ('1.1.0','1.5.0'))
+    assert len(calls)==3+4
 
 
 @pytest.mark.asyncio
-async def test_rollback_window_zero_sends_nothing(tmp_path,monkeypatch):
+async def test_rollback_window_zero_labels_nothing_at_or_below_installed(tmp_path,monkeypatch):
     app,releases=_many(5,installed='1.4.0')
-    sent=[]
-    async def fake_rollup(*args,**kwargs):
-        sent.append(kwargs.get('prompt'))
-        return {'status':'ok','installed':'1.4.0','latest':'1.5.0','groups':{},'headline':''}
-    monkeypatch.setattr(service,'build_rollup',fake_rollup)
     manager=Coordinator(runtime(tmp_path))
     try:
-        settings=manager.settings().model_copy(update={'rollback_window':0})
-        for r in releases: manager.store.save_release(r)
-        await manager.refresh_rollback(app,settings,lambda: asyncio.sleep(0,True))
+        manager.store.save_settings(manager.settings().model_copy(update={'rollback_window':0}))
     finally:
         manager.close()
-    assert sent==[]
+    calls,_=await _run(tmp_path,monkeypatch,[app],releases)
+    assert calls==[('big','1.5.0')]
+
+
+@pytest.mark.asyncio
+async def test_rollup_and_rollback_are_built_from_labels_without_a_model(tmp_path,monkeypatch):
+    app,releases=_many(4,installed='1.2.0')
+    def labels(text,category):
+        return {'status':'ok','tags':[],'items':[{'id':1,'category':category,'text':text,'evidence':'Fixed a crash','section':'','severity':'none','notable':False}]}
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        manager.store.save_app(app)
+        for r,(text,cat) in zip(releases,[('Old fix','fix'),('Kept feature','feature'),('Needs a config change','migration'),('Crash fixed','fix')]):
+            r.classification=labels(text,cat)
+            manager.store.save_release(r)
+        view=manager.view(app.id)
+    finally:
+        manager.close()
+    assert [i['text'] for i in view.rollup['groups']['action']]==['Needs a config change']
+    assert view.rollup['groups']['fixes'][0]['release']=='1.4.0'
+    assert {i['text'] for g in view.rollback['groups'].values() for i in g}=={'Old fix','Kept feature'}

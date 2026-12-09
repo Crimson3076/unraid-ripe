@@ -791,3 +791,18 @@ async def test_stopped_container_is_polled_once_included(monkeypatch, tmp_path):
     stopped = AppRecord(id='docker:stopped', name='stopped', source='docker', image='ghcr.io/o/stopped:latest', installed_digest='sha256:' + '1' * 64, state='exited')
     apps, _, _ = await _collect(monkeypatch, tmp_path, [stopped], settings=Settings(include_stopped=True))
     assert next(a for a in apps if a.id == 'docker:stopped').latest_digest
+
+
+async def test_concurrent_identical_lookups_share_one_request():
+    import asyncio
+    from ripe.sources.collector import CachedHTTP
+    hits = []
+    async def handler(request):
+        hits.append(str(request.url))
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json=[{'tag_name': '1.0.0'}])
+    cache = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        http = CachedHTTP(client, cache.get, cache.__setitem__)
+        results = await asyncio.gather(*(http.get('https://api.github.com/repos/o/r/releases') for _ in range(5)))
+    assert len(hits) == 1 and all(r == results[0] for r in results)

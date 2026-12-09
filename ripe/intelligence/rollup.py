@@ -1,34 +1,33 @@
-"""One "Since your version" summary over every pending release (map -> reduce), evidence-checked."""
+""""Since your version" and "If you need to roll back", assembled from per-release labels with no model call.
+
+Each bullet cites the release line it came from (or a registry/manifest fact), so the view is exactly as
+trustworthy as the labels, and it is always current: it is rebuilt from stored releases on every request.
+"""
 from __future__ import annotations
-import hashlib
-import json
+import re
 from typing import Any
 
-from ripe.models import AppRecord, Release, Settings
-from ripe.versions import compare_versions
-from .evidence import RollupModel, has_evidence
-from .privacy import redact_text
-from .service import (CHUNK_SIZE, MAX_NOTES, LLMUnavailable, LogCall, _prompt, _structured, chunks)
+from ripe.models import AppRecord, Release
+from .evidence import normalise
 
-ROLLUP_PROMPT = 'rollup-v1'
-REDUCE_PROMPT = 'rollup-reduce-v1'
 GROUPS = ('action', 'security', 'features', 'fixes', 'under_the_hood')
 LABELS = {'action': 'What you need to do', 'security': 'Security', 'features': 'New features',
           'fixes': 'Fixes', 'under_the_hood': 'Under the hood'}
+GROUP_OF = {'breaking': 'action', 'migration': 'action', 'deprecation': 'action', 'security': 'security',
+            'feature': 'features', 'fix': 'fixes', 'performance': 'fixes', 'under_the_hood': 'under_the_hood'}
+LIMITS = {'fixes': 40, 'under_the_hood': 15}
+SOURCE = 'labels-v1'
 Groups = dict[str, list[dict]]
+_PIN = re.compile(r'^\s*"?(@?[\w.\-/]+)"?\s*(?:[:=]=?|[<>~^!]=?|@)\s*"?[\^~>=<v]*([\w.\-+]+)"?,?\s*$')
+_GO_PIN = re.compile(r'^\s*([\w.\-]+\.[\w.\-/]+)\s+(v\d[\w.\-+]*)(?:\s*//.*)?$')
 
 
-def manifest_text(diff: list[dict] | None) -> str:
-    """Changed dependency-manifest lines as plain text; both the model input and the evidence source."""
-    lines = []
-    for change in diff or []:
-        lines += [f"{change['file']}: removed {line}" for line in change.get('removed', [])]
-        lines += [f"{change['file']}: added {line}" for line in change.get('added', [])]
-    return '\n'.join(lines)[:CHUNK_SIZE // 2]
+def _pin(line: str):
+    return _PIN.match(line) or _GO_PIN.match(line)
 
 
 def image_items(diff: list[dict] | None) -> list[dict]:
-    """Deterministic facts: the registry-reported image config differences, no model involved."""
+    """Deterministic facts: the registry-reported image config differences."""
     items = []
     for change in diff or []:
         before, after = change.get('installed'), change.get('latest')
@@ -43,175 +42,139 @@ def image_items(diff: list[dict] | None) -> list[dict]:
     return items
 
 
-def rollup_key(app: AppRecord, installed: str | None, latest: str | None, pending: list[Release],
-               image_diff: list[dict] | None, manifest: list[dict] | None, settings: Settings,
-               prompt: str = ROLLUP_PROMPT) -> str:
-    """Per (app, installed, latest) plus the inputs those versions imply and the model setup."""
-    values = [app.id, str(installed), str(latest), str(app.latest_digest), prompt, _prompt(prompt), _prompt(REDUCE_PROMPT),
-              json.dumps([[r.version, hashlib.sha256(r.notes.encode()).hexdigest()] for r in pending]),
-              json.dumps(image_diff or [], sort_keys=True), json.dumps(manifest or [], sort_keys=True),
-              settings.ollama_url, settings.classification_provider, settings.local_model,
-              settings.gemini_model, str(settings.second_opinion)]
-    return hashlib.sha256('\0'.join(values).encode()).hexdigest()
-
-
-def _norm(text: str) -> str:
-    return ' '.join(text.casefold().split())
-
-
-def verify_rollup(model: RollupModel, notes: dict[str, str], manifest: str) -> tuple[Groups, list[str]]:
-    """Keep an item only when its quote really occurs in the release (or manifest diff) it cites."""
-    result: Groups = {}
-    dropped: list[str] = []
-    for group in GROUPS:
-        kept: list[dict] = []
-        seen: set[str] = set()
-        for index, item in enumerate(getattr(model, group)):
-            source = item.model_dump()
-            if source['source'] == 'release':
-                version = next((v for v in notes if v == source['release'] or compare_versions(v, source['release']) == 0), None)
-                ok = version is not None and has_evidence(source['evidence'], notes[version])
-                source['release'] = version or source['release']
+def manifest_items(diff: list[dict] | None) -> list[dict]:
+    """Dependency pins that changed between the installed and latest tag, paired by package name."""
+    items = []
+    for change in diff or []:
+        removed = {m.group(1): (m.group(2), line) for line in change.get('removed', []) if (m := _pin(line))}
+        added = {m.group(1): (m.group(2), line) for line in change.get('added', []) if (m := _pin(line))}
+        before = len(items)
+        for name, (version, line) in added.items():
+            if name in removed and removed[name][0] != version:
+                text = f'{name} {removed[name][0]} → {version}'
+            elif name not in removed:
+                text = f'{name} {version} added'
             else:
-                ok = has_evidence(source['evidence'], manifest)
-                source['release'] = ''
-            text = ' '.join(source['text'].split())[:300]
-            if not ok or not text or _norm(text) in seen:
-                dropped.append(f'{group}[{index}]')
                 continue
-            seen.add(_norm(text))
-            kept.append({**source, 'text': text})
-        result[group] = kept
-    return result, dropped
+            items.append({'text': text, 'source': 'manifest', 'release': '', 'evidence': f"{change['file']}: added {line}"})
+        for name, (version, line) in removed.items():
+            if name not in added:
+                items.append({'text': f'{name} {version} removed', 'source': 'manifest', 'release': '',
+                              'evidence': f"{change['file']}: removed {line}"})
+        lines = [('added', l) for l in change.get('added', [])] + [('removed', l) for l in change.get('removed', [])]
+        if len(items) == before and lines:
+            # Nothing parsed as a version pin: still say the file changed, citing its first changed line.
+            items.append({'text': f"{change['file']}: {len(lines)} dependency line{'s' if len(lines) != 1 else ''} changed",
+                          'source': 'manifest', 'release': '', 'evidence': f"{change['file']}: {lines[0][0]} {lines[0][1]}"})
+    return items
 
 
-def _union(parts: list[Groups]) -> Groups:
-    merged: Groups = {group: [] for group in GROUPS}
-    for group in GROUPS:
-        seen: set[str] = set()
-        for part in parts:
-            for item in part.get(group, []):
-                if _norm(item['text']) not in seen:
-                    seen.add(_norm(item['text']))
-                    merged[group].append(item)
-    return merged
+def release_items(release: Release) -> list[dict]:
+    """Labelled lines of one release. Older stored classifications (and demo fixtures) only have the lists."""
+    c = release.classification or {}
+    if 'items' in c:
+        return [r for r in c['items'] if r.get('category') in GROUP_OF]
+    rows = []
+    for kind, category in (('security', 'security'), ('breaking', 'breaking'), ('migration', 'migration'),
+                           ('big_features', 'feature')):
+        rows += [{'category': category, 'text': i.get('description') or i.get('evidence', ''), 'evidence': i.get('evidence', '')}
+                 for i in c.get(kind, []) if i.get('evidence')]
+    for tag, category in (('bugfix', 'fix'), ('performance', 'performance')):
+        if quote := (c.get('tag_evidence') or {}).get(tag):
+            rows.append({'category': category, 'text': quote, 'evidence': quote})
+    return rows
 
 
-def plan_chunks(releases: list[Release], manifest: str) -> list[dict]:
-    """Greedy map inputs of at most about CHUNK_SIZE characters of notes; dependency changes ride the first."""
-    parts: list[list[tuple[str, str]]] = []
-    current: list[tuple[str, str]] = []
-    size = 0
+def _labelled(release: Release) -> bool:
+    c = release.classification or {}
+    return c.get('status') == 'ok' or bool(c.get('items'))
+
+
+def collect_groups(releases: list[Release]) -> tuple[Groups, dict[str, int]]:
+    """Oldest first, so a change repeated in later notes cites the release that introduced it."""
+    groups: Groups = {g: [] for g in GROUPS}
+    seen: dict[str, set[str]] = {g: set() for g in GROUPS}
+    more = {g: 0 for g in GROUPS}
     for release in releases:
-        for piece in chunks(release.notes):
-            if current and size + len(piece) > CHUNK_SIZE:
-                parts.append(current)
-                current, size = [], 0
-            current.append((release.version, piece))
-            size += len(piece)
-    if current:
-        parts.append(current)
-    plan = [{'releases': part, 'manifest': ''} for part in parts] or [{'releases': [], 'manifest': ''}]
-    plan[0]['manifest'] = manifest
-    return plan
+        for row in release_items(release):
+            group = GROUP_OF[row['category']]
+            key = normalise(row['text'])
+            if not key or key in seen[group]:
+                continue
+            seen[group].add(key)
+            if len(groups[group]) >= LIMITS.get(group, 10_000):
+                more[group] += 1
+                continue
+            item = {'text': row['text'], 'source': 'release', 'release': release.version, 'evidence': row['evidence']}
+            if row['category'] in ('deprecation', 'migration', 'breaking'):
+                item['kind'] = row['category']
+            groups[group].append(item)
+    return groups, more
 
 
 def headline(groups: Groups, installed: str | None, missing: int) -> str:
     total = sum(len(items) for items in groups.values())
     for group in GROUPS:
         if groups.get(group):
-            more = f' (+{total - 1} more)' if total > 1 else ''
-            return f"{LABELS[group]}: {groups[group][0]['text']}{more}"
+            extra = f' (+{total - 1} more)' if total > 1 else ''
+            return f"{LABELS[group]}: {groups[group][0]['text']}{extra}"
     if missing:
         return f"Nothing notable found since {installed}; {missing} {'release has' if missing == 1 else 'releases have'} no notes."
     return f'Nothing notable found since {installed}.'
 
 
-async def build_rollup(app: AppRecord, installed: str | None, latest: str | None, pending: list[Release],
-                       settings: Settings, *, image_diff: list[dict] | None = None,
-                       manifest_diff: list[dict] | None = None, gemini_key: str | None = None,
-                       model_unavailable: str | None = None, log_call: LogCall = lambda _: None,
-                       prompt: str = ROLLUP_PROMPT) -> dict:
-    """status 'ok' is cacheable; 'unavailable' keeps the deterministic image facts and is retried."""
-    with_notes = [r for r in pending if r.notes.strip() and len(r.notes) <= MAX_NOTES]
-    no_notes = [r.version for r in pending if r not in with_notes]
-    facts = image_items(image_diff)
-    manifest = manifest_text(manifest_diff)
-    base = {'installed': installed, 'latest': latest, 'releases': [r.version for r in pending],
-            'no_notes': no_notes, 'prompt_version': prompt}
-    ai: Groups = {group: [] for group in GROUPS}
-    provider_failures: list[str] = []
-    provenance: list[dict[str, str]] = []
-    if (with_notes or manifest) and model_unavailable:
-        groups = {'under_the_hood': facts} if facts else {}
-        return {**base, 'status': 'unavailable', 'error': model_unavailable, 'groups': groups,
-                'headline': headline(groups, installed, len(no_notes)) if groups else ''}
-    if with_notes or manifest:
-        # Same rule as classification: only public notes may reach a cloud model.
-        public = all(r.id.startswith(('github:', 'unraid:')) for r in with_notes)
-        primary = settings.classification_provider if public else 'local'
-        requested = [primary]
-        if settings.second_opinion and public:
-            requested.append('gemini' if primary == 'local' else 'local')
-        if 'gemini' in requested and not gemini_key:
-            requested = [p for p in requested if p != 'gemini'] or ['local']
-        pseudo = Release(id='rollup:' + app.id, app_id=app.id, version=latest or '')
-        full_notes = {r.version: r.notes for r in with_notes}
-        plan = plan_chunks(with_notes, manifest)
+def _provenance(releases: list[Release]) -> dict[str, Any]:
+    for release in releases:
+        c = release.classification or {}
+        if c.get('status') == 'ok' and c.get('model') not in (None, 'none'):
+            return {'provider': c.get('provider'), 'model': c.get('model'), 'prompt_version': c.get('prompt_version')}
+    return {'prompt_version': SOURCE}
 
-        async def run_provider(provider: str) -> Groups:
-            model = settings.local_model if provider == 'local' else settings.gemini_model
-            head = {'app': redact_text(app.name, private=True), 'installed_version': redact_text(str(installed), private=True),
-                    'latest_version': redact_text(str(latest), private=True)}
-            parts = []
-            for index, chunk in enumerate(plan):
-                notes: dict[str, str] = {}
-                for version, piece in chunk['releases']:
-                    notes[version] = notes.get(version, '') + piece + '\n'
-                payload = {**head, 'releases': [{'version': redact_text(v, private=True), 'notes': redact_text(t, private=True)} for v, t in notes.items()]}
-                if chunk['manifest']:
-                    payload['dependency_changes'] = redact_text(chunk['manifest'], private=True)
-                part, _ = await _structured(provider, model, prompt, payload, RollupModel, settings, gemini_key,
-                                            log_call, pseudo, index,
-                                            lambda parsed, n=notes, m=chunk['manifest']: verify_rollup(parsed, n, m))
-                parts.append(part)
-            merged = _union(parts)
-            if len(parts) > 1 and any(merged.values()):
-                try:
-                    reduced, _ = await _structured(provider, model, REDUCE_PROMPT, {**head, 'candidate_items': {
-                        g: [{k: redact_text(str(v), private=True) for k, v in item.items()} for item in items]
-                        for g, items in merged.items()}}, RollupModel, settings, gemini_key, log_call, pseudo, len(parts),
-                        lambda parsed: verify_rollup(parsed, full_notes, manifest))
-                    if any(reduced.values()):
-                        merged = reduced
-                except LLMUnavailable as exc:
-                    provider_failures.append(f'{provider} merge: {redact_text(str(exc), secrets=(gemini_key or "",))}')
-            provenance.append({'provider': provider, 'model': model})
-            return merged
 
-        results: list[Groups] = []
-        for provider in requested:
-            if any(p['provider'] == provider for p in provenance):
-                continue
-            try:
-                results.append(await run_provider(provider))
-            except LLMUnavailable as exc:
-                provider_failures.append(f'{provider}: {redact_text(str(exc), secrets=(gemini_key or "",))}')
-                # Gemini failures fall back to the local model, as in classification.
-                if provider == 'gemini' and not any(p['provider'] == 'local' for p in provenance):
-                    try:
-                        results.append(await run_provider('local'))
-                    except LLMUnavailable as local_exc:
-                        provider_failures.append('local: ' + redact_text(str(local_exc)))
-        if not results:
-            groups = {'under_the_hood': facts} if facts else {}
-            return {**base, 'status': 'unavailable', 'error': '; '.join(provider_failures) or 'Model unavailable',
-                    'groups': groups, 'headline': headline(groups, installed, len(no_notes)) if groups else ''}
-        ai = _union(results)
-    ai['under_the_hood'] = _union([{'under_the_hood': facts}, {'under_the_hood': ai['under_the_hood']}])['under_the_hood']
-    groups = {group: ai[group] for group in GROUPS if ai[group]}
-    result: dict[str, Any] = {**base, 'status': 'ok', 'groups': groups, 'headline': headline(groups, installed, len(no_notes)),
-                              'provenance': provenance, 'provider_errors': provider_failures}
-    if provenance:
-        result.update(provider=provenance[0]['provider'], model=provenance[0]['model'])
+def build_rollup(app: AppRecord, installed: str | None, latest: str | None, pending: list[Release], *,
+                 image_diff: list[dict] | None = None, manifest_diff: list[dict] | None = None,
+                 total: int | None = None) -> dict | None:
+    """The "Since your version" card. pending is oldest first; total is the span size before the analysis cap."""
+    if not installed or not (pending or image_diff):
+        return None
+    with_notes = [r for r in pending if r.notes.strip()]
+    if app.section == 'firmware' and not with_notes:
+        return None
+    no_notes = [r.version for r in pending if not r.notes.strip()]
+    groups, more = collect_groups(pending)
+    facts = image_items(image_diff) + manifest_items(manifest_diff)
+    groups['under_the_hood'] = facts + groups['under_the_hood']
+    labelled = [r for r in with_notes if _labelled(r)]
+    unlabelled = [r for r in with_notes if not _labelled(r)]
+    result: dict[str, Any] = {'installed': installed, 'latest': latest, 'releases': [r.version for r in pending],
+                              'no_notes': no_notes, **_provenance(labelled)}
+    shown = {g: items for g, items in groups.items() if items}
+    if with_notes and not labelled:
+        errors = [(r.classification or {}).get('error') for r in unlabelled]
+        result.update(status='unavailable', error=next((e for e in errors if e), 'not analysed yet'),
+                      groups=shown, headline=headline(shown, installed, len(no_notes)) if shown else '')
+        return result
+    result.update(status='ok', groups=shown, headline=headline(shown, installed, len(no_notes)),
+                  more={g: n for g, n in more.items() if n})
+    notes = []
+    if total and total > len(pending):
+        notes.append(f'Covers the newest {len(pending)} of {total} releases; {total - len(pending)} older not analysed.')
+    if unlabelled:
+        notes.append(f"{len(unlabelled)} {'release is' if len(unlabelled) == 1 else 'releases are'} not analysed yet "
+                     f"({', '.join(r.version for r in unlabelled[:5])}{'…' if len(unlabelled) > 5 else ''}).")
+    if notes:
+        result['span_note'] = ' '.join(notes)
     return result
+
+
+def build_rollback(installed: str | None, window: list[Release]) -> dict | None:
+    """What going back below the installed version would lose, from the newest few releases at or below it."""
+    labelled = [r for r in window if _labelled(r)]
+    if not installed or not labelled:
+        return None
+    groups, more = collect_groups(labelled)
+    shown = {g: items for g, items in groups.items() if items}
+    if not shown:
+        return None
+    return {'status': 'ok', 'installed': installed, 'latest': installed, 'releases': [r.version for r in window],
+            'groups': shown, 'more': {g: n for g, n in more.items() if n}, **_provenance(labelled)}
