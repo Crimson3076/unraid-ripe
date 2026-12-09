@@ -277,12 +277,11 @@ async def test_poll_passes_current_credentials_to_collect_and_classify(tmp_path,
         return release.model_copy(update={'classification': {'status': 'unknown', 'tags': []}, 'classification_key': 'k'})
     async def ready(settings):
         return True
-    async def analyze(release, *args, **kwargs):
-        release.applicability = []
-        return release
+    async def analyze(app, releases, *args, **kwargs):
+        return {r.id: [] for r in releases}
     monkeypatch.setattr(service, 'collect', fake_collect)
     monkeypatch.setattr(service, 'classify_release', fake_classify)
-    monkeypatch.setattr(service, 'analyze_applicability', analyze)
+    monkeypatch.setattr(service, 'analyze_app_applicability', analyze)
     manager = Coordinator(make_runtime(tmp_path, github='env-github-token-value', gemini='env-gemini-key-value'))
     manager.request_poll = lambda: False
     manager.local_ready = ready

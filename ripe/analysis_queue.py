@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 from .models import AppRecord, Release
 from .versions import compare_versions, parse_version
+from .intelligence.notes import ADVISORY
 
 MIN_NOTE_CHARS = 40
 _LINK = re.compile(r"https?://\S+|\[[^\]]*\]\([^)]*\)")
@@ -25,7 +26,9 @@ def is_pending(release: Release, app: AppRecord) -> bool:
 
 
 def trivial_notes(notes: str) -> bool:
-    """Only a 'Full Changelog' link, or too little text to classify."""
+    """Only a 'Full Changelog' link, or too little text to classify. An advisory ID is never trivial."""
+    if ADVISORY.search(notes or ""):
+        return False
     text = _BOILERPLATE.sub("", _LINK.sub("", notes or ""))
     text = re.sub(r"[\W_]+", " ", text).strip()
     return len(text) < MIN_NOTE_CHARS

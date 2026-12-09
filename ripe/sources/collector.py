@@ -155,8 +155,18 @@ class CachedHTTP:
         self.client = client
         self.cache_get = cache_get or (lambda _: None)
         self.cache_set = cache_set or (lambda *_: None)
+        self.inflight: dict[str, asyncio.Future] = {}
 
     async def get(self, url: str, *, headers: JSON | None = None, ttl: int = 21600, source: str = "Upstream") -> Any:
+        """Concurrent lookups of the same URL share one request."""
+        task = self.inflight.get(url)
+        if task is None:
+            task = asyncio.ensure_future(self._get(url, headers=headers, ttl=ttl, source=source))
+            self.inflight[url] = task
+            task.add_done_callback(lambda _: self.inflight.pop(url, None))
+        return await asyncio.shield(task)
+
+    async def _get(self, url: str, *, headers: JSON | None = None, ttl: int = 21600, source: str = "Upstream") -> Any:
         key = "http:" + hashlib.sha256(url.encode()).hexdigest()
         cached = self.cache_get(key) or {}
         if cached.get("fetched", 0) + ttl > time.time() and "body" in cached:
@@ -321,6 +331,7 @@ LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~:/@-]{0,127}")
 IMAGE_LABELS = ("org.opencontainers.image.base.name", "org.opencontainers.image.ref.name")
 MANIFEST_FILE = re.compile(r"(?:^|/)(?:package\.json|requirements[\w.-]*\.txt|pyproject\.toml|composer\.json|go\.mod)$")
 MAX_TAG_PAGES = 10
+COLLECT_CONCURRENCY = 6
 MAX_RETRY_WAIT = 30
 MAX_ATTEMPTS = 3
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
@@ -971,144 +982,156 @@ async def collect(settings: Settings, *, github_token: str | None = None, ha_tok
         # Pagination can stop at an installed version's historical base. A
         # repository-only cache would silently give older installations the
         # shorter span fetched for a newer installation of the same app.
-        upstream_cache: dict[tuple[str, str | None], list[Release] | str] = {}
-        for app in apps:
-            if hidden(app, settings, by_id):
-                # Ignored, merged or stopped: no registry or GitHub traffic at all.
+        upstream_cache: dict[tuple[str, str | None], Any] = {}
+        gate = asyncio.Semaphore(COLLECT_CONCURRENCY)
+
+        async def lookup(app: AppRecord):
+                if hidden(app, settings, by_id):
+                    # Ignored, merged or stopped: no registry or GitHub traffic at all.
+                    if progress:
+                        progress.source_done(app.name)
+                    return
+                if progress:
+                    progress.working_on(app.name)
+                registry_ok = False
+                if app.source == "docker" and app.image and is_local_image(app.image, app.installed_digest, bool(existing.get(app.id) and existing[app.id].latest_digest)):
+                    # Never pulled from a registry: nothing to look up, and not an error.
+                    app.detected["local_build"] = "local build (not tracked)"
+                elif app.source == "docker" and app.image:
+                    try:
+                        metadata = await registry.metadata(app.image, app.installed_digest, match_version=not bool(app.installed_version))
+                        app.latest_digest = metadata.get("latest_digest")
+                        app.latest_only = bool(metadata.get("latest_only")) and not metadata.get("truncated_tags")
+                        app.update_available = metadata.get("update_available")
+                        if not app.installed_version:
+                            app.installed_version = metadata.get("installed_version")
+                        if app.installed_version and app.image and any(v in app.image for v in ("lscr.io/linuxserver/", "linuxserver/")):
+                            match = re.fullmatch(r"(?:version-)?(v?\d+\.\d+(?:\.\d+)?(?:[.\d]*))(?:(?:-ls|build)\d+)?", app.installed_version)
+                            if match:
+                                app.installed_version = match.group(1)
+                                app.detected["version_mapping"] = "LinuxServer upstream version tag"
+                        previous = existing.get(app.id)
+                        if app.latest_digest and previous and previous.latest_digest == app.latest_digest:
+                            app.image_changed_at = previous.image_changed_at
+                        elif app.latest_digest and app.update_available:
+                            app.image_changed_at = utcnow()
+                            app.detected["image_change_date_kind"] = "first_observed"
+                        if metadata.get("truncated_tags"):
+                            error(app.id, "Registry tag list is incomplete; latest-only status is unknown")
+                        previous = existing.get(app.id)
+                        registry_ok = True
+                    except RateLimited:
+                        # Keep the last known registry data and retry on the next poll.
+                        previous = existing.get(app.id)
+                        # Only reuse it when this is still the same installation.
+                        if previous and previous.image == app.image and previous.installed_digest == app.installed_digest:
+                            app.latest_digest, app.latest_only = previous.latest_digest, previous.latest_only
+                            app.update_available, app.image_changed_at = previous.update_available, previous.image_changed_at
+                            app.installed_version = app.installed_version or previous.installed_version
+                        app.detected["registry_status"] = "Registry rate limited; last known data kept, retrying next poll"
+                    except SourceError as exc:
+                        error(app.id, str(exc))
+                    except PARSE_ERRORS:
+                        error(app.id, "Registry: parse error")
+                flagged = (existing[app.id].detected.get("invalid_mapping") if app.id in existing else None) or {}
+                if app.upstream_repo and str(flagged.get("repo", "")).lower() == app.upstream_repo.lower() \
+                        and flagged.get("token") == token_fingerprint(github_token) and time.time() - float(flagged.get("at") or 0) < MAPPING_RETRY_SECONDS:
+                    # Known to 404: keep the flag until the mapping or token changes, or the retry window passes.
+                    app.detected["invalid_mapping"] = flagged
+                    app.error = MAPPING_ERROR
+                elif app.upstream_repo:
+                    cache_key = (app.upstream_repo, app.installed_version)
+                    try:
+                        if cache_key not in upstream_cache:
+                            # Apps sharing a repository and version wait on one request instead of racing.
+                            upstream_cache[cache_key] = asyncio.ensure_future(github_releases(cached, app.upstream_repo, app.id, github_token, app.installed_version))
+                        upstream = upstream_cache[cache_key]
+                        if isinstance(upstream, asyncio.Future):
+                            upstream = await upstream
+                        if isinstance(upstream, SourceError):
+                            raise upstream
+                        if isinstance(upstream, str):
+                            raise SourceError(upstream)
+                        app_releases = [r.model_copy(update={"app_id":app.id}) for r in upstream]
+                        # GitHub's list is ordered by published_at, not semantic version.
+                        # For pinned/LTS/CalVer images, the highest final release is the
+                        # best public upstream candidate; channel differences remain visible.
+                        if latest := latest_stable(app_releases):
+                            if app.source != "home_assistant" or not app.latest_version:
+                                app.latest_version = latest.version
+                        # Prefer GitHub's dated full release over HA's undated summary.
+                        releases[:] = [r for r in releases if not (r.app_id==app.id and any(r.version==g.version or compare_versions(r.version, g.version)==0 for g in app_releases))]
+                        releases.extend(app_releases)
+                        base = next((r.version for r in app_releases if compare_versions(r.version, app.installed_version) == 0), None)
+                        head = next((r.version for r in app_releases if compare_versions(r.version, app.latest_version) == 0), None)
+                        if base and head and compare_versions(head, base) == 1:
+                            span = {"repo": app.upstream_repo, "base": base, "head": head}
+                            try:
+                                if changes := await manifest_diff(cached, app.upstream_repo, base, head, github_token):
+                                    app.detected["manifest_diff"] = changes
+                                    app.detected["manifest_diff_for"] = span
+                            except (SourceError, *PARSE_ERRORS):
+                                previous = existing.get(app.id)
+                                # Reuse only a diff computed for exactly this repo, base and head.
+                                if previous and previous.detected.get("manifest_diff") and previous.detected.get("manifest_diff_for") == span:
+                                    app.detected["manifest_diff"] = previous.detected["manifest_diff"]
+                                    app.detected["manifest_diff_for"] = span
+                    except SourceNotFound as exc:
+                        upstream_cache[cache_key] = exc
+                        if app.detected.pop("upstream_auto", False):
+                            # An automatically detected repo that does not exist is dropped, not flagged.
+                            app.upstream_repo = None
+                            app.detected.get("profile_evidence", {}).pop("upstream_repo", None)
+                            app.detected["mapping_hint"] = "Detected upstream repository was not found; choose one in the app profile"
+                        else:
+                            app.detected["invalid_mapping"] = {"repo": app.upstream_repo, "status": 404, "at": time.time(), "token": token_fingerprint(github_token), "suggestion": mapping_suggestion(app)}
+                            app.error = MAPPING_ERROR
+                            error(app.id, f"GitHub: {app.upstream_repo} not found (HTTP 404); mapping needs attention")
+                    except SourceError as exc:
+                        upstream_cache[cache_key] = str(exc)
+                        if str(exc) == "GitHub: HTTP 404" and app.detected.pop("upstream_auto", False):
+                            # An automatically detected repo that does not exist is dropped, not trusted.
+                            app.upstream_repo = None
+                            app.detected.get("profile_evidence", {}).pop("upstream_repo", None)
+                            app.detected["mapping_hint"] = "Detected upstream repository was not found; choose one in the app profile"
+                        else:
+                            app.error = str(exc)
+                            error(app.id, str(exc))
+                    except PARSE_ERRORS:
+                        upstream_cache[cache_key] = "GitHub: parse error"
+                        app.error = "GitHub: parse error"
+                        error(app.id, "GitHub: parse error")
+                elif app.source == "docker":
+                    # A missing mapping is a hint, not a source failure: the digest
+                    # logic still gives a valid status for unmapped :latest images.
+                    app.detected["mapping_hint"] = "No upstream repository mapping; choose one in the app profile"
+                if registry_ok and app.installed_digest and wants_image_diff(app):
+                    # After the upstream lookup: version-tagged images need latest_version to pick the target.
+                    previous = existing.get(app.id)
+                    identity = {"image": app.image, "installed_digest": app.installed_digest,
+                                "latest_digest": app.latest_digest, "latest_version": app.latest_version}
+                    try:
+                        diff = await registry.image_diff(app.image, app.installed_digest, app.latest_version or None, (app.installed_version, app.latest_version))
+                        if diff:
+                            app.detected["image_diff"] = diff
+                            app.detected["image_diff_for"] = identity
+                    except RateLimited:
+                        app.detected["registry_status"] = "Registry rate limited; last known data kept, retrying next poll"
+                    except (SourceError, *PARSE_ERRORS):
+                        pass
+                    # Optional facts: keep the last diff only for the very same installed and target image.
+                    if "image_diff" not in app.detected and previous and previous.detected.get("image_diff") and previous.detected.get("image_diff_for") == identity:
+                        app.detected["image_diff"] = previous.detected["image_diff"]
+                        app.detected["image_diff_for"] = identity
+                if not app.installed_version and app.image_created_at:
+                    app.detected["version_fallback"] = "unknown (image date " + app.image_created_at.date().isoformat() + ")"
                 if progress:
                     progress.source_done(app.name)
-                continue
-            if progress:
-                progress.working_on(app.name)
-            registry_ok = False
-            if app.source == "docker" and app.image and is_local_image(app.image, app.installed_digest, bool(existing.get(app.id) and existing[app.id].latest_digest)):
-                # Never pulled from a registry: nothing to look up, and not an error.
-                app.detected["local_build"] = "local build (not tracked)"
-            elif app.source == "docker" and app.image:
-                try:
-                    metadata = await registry.metadata(app.image, app.installed_digest, match_version=not bool(app.installed_version))
-                    app.latest_digest = metadata.get("latest_digest")
-                    app.latest_only = bool(metadata.get("latest_only")) and not metadata.get("truncated_tags")
-                    app.update_available = metadata.get("update_available")
-                    if not app.installed_version:
-                        app.installed_version = metadata.get("installed_version")
-                    if app.installed_version and app.image and any(v in app.image for v in ("lscr.io/linuxserver/", "linuxserver/")):
-                        match = re.fullmatch(r"(?:version-)?(v?\d+\.\d+(?:\.\d+)?(?:[.\d]*))(?:(?:-ls|build)\d+)?", app.installed_version)
-                        if match:
-                            app.installed_version = match.group(1)
-                            app.detected["version_mapping"] = "LinuxServer upstream version tag"
-                    previous = existing.get(app.id)
-                    if app.latest_digest and previous and previous.latest_digest == app.latest_digest:
-                        app.image_changed_at = previous.image_changed_at
-                    elif app.latest_digest and app.update_available:
-                        app.image_changed_at = utcnow()
-                        app.detected["image_change_date_kind"] = "first_observed"
-                    if metadata.get("truncated_tags"):
-                        error(app.id, "Registry tag list is incomplete; latest-only status is unknown")
-                    previous = existing.get(app.id)
-                    registry_ok = True
-                except RateLimited:
-                    # Keep the last known registry data and retry on the next poll.
-                    previous = existing.get(app.id)
-                    # Only reuse it when this is still the same installation.
-                    if previous and previous.image == app.image and previous.installed_digest == app.installed_digest:
-                        app.latest_digest, app.latest_only = previous.latest_digest, previous.latest_only
-                        app.update_available, app.image_changed_at = previous.update_available, previous.image_changed_at
-                        app.installed_version = app.installed_version or previous.installed_version
-                    app.detected["registry_status"] = "Registry rate limited; last known data kept, retrying next poll"
-                except SourceError as exc:
-                    error(app.id, str(exc))
-                except PARSE_ERRORS:
-                    error(app.id, "Registry: parse error")
-            flagged = (existing[app.id].detected.get("invalid_mapping") if app.id in existing else None) or {}
-            if app.upstream_repo and str(flagged.get("repo", "")).lower() == app.upstream_repo.lower() \
-                    and flagged.get("token") == token_fingerprint(github_token) and time.time() - float(flagged.get("at") or 0) < MAPPING_RETRY_SECONDS:
-                # Known to 404: keep the flag until the mapping or token changes, or the retry window passes.
-                app.detected["invalid_mapping"] = flagged
-                app.error = MAPPING_ERROR
-            elif app.upstream_repo:
-                cache_key = (app.upstream_repo, app.installed_version)
-                try:
-                    if cache_key not in upstream_cache:
-                        upstream_cache[cache_key] = await github_releases(cached, app.upstream_repo, app.id, github_token, app.installed_version)
-                    upstream = upstream_cache[cache_key]
-                    if isinstance(upstream, SourceError):
-                        raise upstream
-                    if isinstance(upstream, str):
-                        raise SourceError(upstream)
-                    app_releases = [r.model_copy(update={"app_id":app.id}) for r in upstream]
-                    # GitHub's list is ordered by published_at, not semantic version.
-                    # For pinned/LTS/CalVer images, the highest final release is the
-                    # best public upstream candidate; channel differences remain visible.
-                    if latest := latest_stable(app_releases):
-                        if app.source != "home_assistant" or not app.latest_version:
-                            app.latest_version = latest.version
-                    # Prefer GitHub's dated full release over HA's undated summary.
-                    releases[:] = [r for r in releases if not (r.app_id==app.id and any(r.version==g.version or compare_versions(r.version, g.version)==0 for g in app_releases))]
-                    releases.extend(app_releases)
-                    base = next((r.version for r in app_releases if compare_versions(r.version, app.installed_version) == 0), None)
-                    head = next((r.version for r in app_releases if compare_versions(r.version, app.latest_version) == 0), None)
-                    if base and head and compare_versions(head, base) == 1:
-                        span = {"repo": app.upstream_repo, "base": base, "head": head}
-                        try:
-                            if changes := await manifest_diff(cached, app.upstream_repo, base, head, github_token):
-                                app.detected["manifest_diff"] = changes
-                                app.detected["manifest_diff_for"] = span
-                        except (SourceError, *PARSE_ERRORS):
-                            previous = existing.get(app.id)
-                            # Reuse only a diff computed for exactly this repo, base and head.
-                            if previous and previous.detected.get("manifest_diff") and previous.detected.get("manifest_diff_for") == span:
-                                app.detected["manifest_diff"] = previous.detected["manifest_diff"]
-                                app.detected["manifest_diff_for"] = span
-                except SourceNotFound as exc:
-                    upstream_cache[cache_key] = exc
-                    if app.detected.pop("upstream_auto", False):
-                        # An automatically detected repo that does not exist is dropped, not flagged.
-                        app.upstream_repo = None
-                        app.detected.get("profile_evidence", {}).pop("upstream_repo", None)
-                        app.detected["mapping_hint"] = "Detected upstream repository was not found; choose one in the app profile"
-                    else:
-                        app.detected["invalid_mapping"] = {"repo": app.upstream_repo, "status": 404, "at": time.time(), "token": token_fingerprint(github_token), "suggestion": mapping_suggestion(app)}
-                        app.error = MAPPING_ERROR
-                        error(app.id, f"GitHub: {app.upstream_repo} not found (HTTP 404); mapping needs attention")
-                except SourceError as exc:
-                    upstream_cache[cache_key] = str(exc)
-                    if str(exc) == "GitHub: HTTP 404" and app.detected.pop("upstream_auto", False):
-                        # An automatically detected repo that does not exist is dropped, not trusted.
-                        app.upstream_repo = None
-                        app.detected.get("profile_evidence", {}).pop("upstream_repo", None)
-                        app.detected["mapping_hint"] = "Detected upstream repository was not found; choose one in the app profile"
-                    else:
-                        app.error = str(exc)
-                        error(app.id, str(exc))
-                except PARSE_ERRORS:
-                    upstream_cache[cache_key] = "GitHub: parse error"
-                    app.error = "GitHub: parse error"
-                    error(app.id, "GitHub: parse error")
-            elif app.source == "docker":
-                # A missing mapping is a hint, not a source failure: the digest
-                # logic still gives a valid status for unmapped :latest images.
-                app.detected["mapping_hint"] = "No upstream repository mapping; choose one in the app profile"
-            if registry_ok and app.installed_digest and wants_image_diff(app):
-                # After the upstream lookup: version-tagged images need latest_version to pick the target.
-                previous = existing.get(app.id)
-                identity = {"image": app.image, "installed_digest": app.installed_digest,
-                            "latest_digest": app.latest_digest, "latest_version": app.latest_version}
-                try:
-                    diff = await registry.image_diff(app.image, app.installed_digest, app.latest_version or None, (app.installed_version, app.latest_version))
-                    if diff:
-                        app.detected["image_diff"] = diff
-                        app.detected["image_diff_for"] = identity
-                except RateLimited:
-                    app.detected["registry_status"] = "Registry rate limited; last known data kept, retrying next poll"
-                except (SourceError, *PARSE_ERRORS):
-                    pass
-                # Optional facts: keep the last diff only for the very same installed and target image.
-                if "image_diff" not in app.detected and previous and previous.detected.get("image_diff") and previous.detected.get("image_diff_for") == identity:
-                    app.detected["image_diff"] = previous.detected["image_diff"]
-                    app.detected["image_diff_for"] = identity
-            if not app.installed_version and app.image_created_at:
-                app.detected["version_fallback"] = "unknown (image date " + app.image_created_at.date().isoformat() + ")"
-            if progress:
-                progress.source_done(app.name)
+
+        async def guarded(app: AppRecord):
+            async with gate:
+                await lookup(app)
+
+        # A few apps at a time: registry and GitHub lookups are network-bound, and a cap keeps us polite.
+        await asyncio.gather(*(guarded(app) for app in apps))
     return apps, releases, errors

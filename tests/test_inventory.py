@@ -257,13 +257,10 @@ async def test_firmware_without_notes_never_reaches_a_model(tmp_path, monkeypatc
     async def boom(*args, **kwargs):
         raise AssertionError("model must not be called")
 
-    monkeypatch.setattr("ripe.service.build_rollup", boom)
-
-    async def ready():
-        raise AssertionError("model must not be probed")
-
-    await manager.refresh_rollup(app, manager.settings(), ready)
+    monkeypatch.setattr("ripe.intelligence.service._call_model", boom)
+    view = manager.view(app.id)
     manager.close()
+    assert view.rollup is None
 
 
 def test_latest_only_ignore_pins_the_digest_not_the_upstream_version(tmp_path):

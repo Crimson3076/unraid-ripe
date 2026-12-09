@@ -254,11 +254,11 @@ def test_profile_patch_marks_edited_fields_as_user(tmp_path):
 @pytest.mark.asyncio
 async def test_env_values_and_probe_results_never_reach_gemini(monkeypatch):
     from ripe.intelligence import service as llm, classify_release
-    from test_intelligence import classification, release
+    from test_intelligence import labels, release
     sent = []
-    async def fake(provider, model, prompt, payload, settings, key):
+    async def fake(provider, model, prompt, payload, settings, key, schema=None):
         sent.append((provider, json.dumps(payload) + prompt))
-        return json.dumps(classification())
+        return labels()
     monkeypatch.setattr(llm, '_call_model', fake)
     app = AppRecord(id='docker:x', name='x', source='docker', profile=Profile(config={'env': {'database_host': 'dawarich_db'}}, own_login=True, dependencies=['dawarich_db']))
     await classify_release(release(), app, Settings(classification_provider='gemini'), gemini_key='k' * 20)

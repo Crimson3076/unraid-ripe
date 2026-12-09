@@ -117,14 +117,14 @@ async def test_poll_reports_progress_from_start_to_finish(tmp_path, monkeypatch)
 
     async def classify(release, app, settings, **kwargs):
         seen.append(manager.progress.snapshot())
-        return release.model_copy(update={'classification': {'status': 'ok', 'tags': [], 'tag_evidence': {}}, 'classification_key': classification_key(release, app, settings)})
+        return release.model_copy(update={'classification': {'status': 'ok', 'items': [], 'tags': [], 'tag_evidence': {}}, 'classification_key': classification_key(release, app, settings)})
 
-    async def applic(release, app, settings, **kwargs):
-        return release
+    async def applic(app, releases, settings, **kwargs):
+        return {r.id: [] for r in releases}
 
     monkeypatch.setattr(service, 'collect', collect)
     monkeypatch.setattr(service, 'classify_release', classify)
-    monkeypatch.setattr(service, 'analyze_applicability', applic)
+    monkeypatch.setattr(service, 'analyze_app_applicability', applic)
     monkeypatch.setattr(manager, 'local_ready', ready)
     try:
         assert manager.request_poll() is True

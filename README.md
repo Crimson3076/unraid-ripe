@@ -4,24 +4,24 @@ Ripe is a self-hosted update tracker for Unraid, Docker containers and Home Assi
 
 Ripe stores its SQLite database and cache in `/config`. Docker access is limited to container/image inspection. Home Assistant discovery reads `update.*` entities. Notifications are optional, disabled by default, and delivered through a Home Assistant script that you configure.
 
-## Build and run
+## Install or build
 
-The image is not yet published to a registry. Build it from this checkout:
+Every push to `main` that passes CI publishes `ghcr.io/crimson3076/unraid-ripe:latest` (plus a `sha-…` tag, and a
+version tag for releases). The Unraid template uses that image, so Unraid's own update check picks up new builds.
+
+To build locally instead:
 
 ```sh
 docker build -t ripe:stage1 .
 ```
 
-To update an existing Compose installation, pull the source and rebuild using
+To update an existing Compose installation built from source, pull and rebuild using
 the same private `.env` and appdata mount:
 
 ```sh
 git pull --ff-only
 docker compose --env-file .env -f deploy/compose.yaml up -d --build
 ```
-
-For the Unraid template's locally built `ripe:stage1` image, rebuild that tag and
-recreate the container through its existing template, retaining `/config`.
 
 The normal Docker build needs PyPI access. If the builder has no package-network access, [deploy/build-offline.sh](deploy/build-offline.sh) can download exact locked wheels on the host and install them offline in a temporary build context. It preserves TLS/checksum verification and currently requires Linux x86_64 with Python 3.12.
 
@@ -37,7 +37,7 @@ Compose binds the WebUI to loopback by default. For LAN access, set `RIPE_BIND_I
 
 ### Unraid Docker tab
 
-Copy [deploy/my-ripe.xml](deploy/my-ripe.xml) to `/boot/config/plugins/dockerMan/templates-user/my-ripe.xml`, then use **Docker → Add Container → ripe**. The template uses the locally built `ripe:stage1` image. Review the appdata path, host bind, allowed hosts, socket group and integration settings before starting.
+Copy [deploy/my-ripe.xml](deploy/my-ripe.xml) to `/boot/config/plugins/dockerMan/templates-user/my-ripe.xml`, then use **Docker → Add Container → ripe**. The template uses the published GHCR image; change Repository to `ripe:stage1` to run a local build. Review the appdata path, host bind, allowed hosts, socket group and integration settings before starting.
 
 The template defaults to a loopback WebUI binding. For LAN access, change its publish address and WebUI URL, and include the chosen hostname/IP in the allowed-hosts setting. The container runs as UID 99/GID 100, the usual Unraid `nobody:users` identity. Give that user access to Ripe's appdata directory without changing ownership of unrelated or existing application data.
 
@@ -153,13 +153,38 @@ Pending release records show classifications, evidence quotes and source links. 
 - An applicable security fix can recommend the earliest pending version containing the fix before the newest version ripens. With multiple fixes, the target must contain all known applicable fixes. Installation remains the user's decision.
 - Major version changes, database major changes, prereleases and latest-only images are shown independently of LLM classifications. A latest-only image offers only “latest” or “wait”.
 
-Unknown applicability is treated conservatively. A “does not apply” conclusion requires verified changelog and profile quotes. Keywords check completeness; they never assign classification tags. Unaddressed passages and model disagreements are flagged for review.
+Unknown applicability is treated conservatively. A “does not apply” conclusion requires an exact profile quote. Advisory IDs always make a line a security item; otherwise categories come from the model, never from keywords. Breaking-looking lines labelled as harmless, and model disagreements on a risk, are flagged for review.
 
-### Model privacy and evidence
+### How release notes reach the model
 
-Versioned prompts live in [ripe/prompts](ripe/prompts). Public-source release classifications can use Ollama, Gemini or a second opinion. Private “does this affect me?” analysis always uses local Ollama. Gemini receives only public release text, public app identity and version; profiles, config contents, paths, addresses and secrets are excluded.
+1. **Prepared in code.** Each release's notes are split into numbered lines. Contributor lists, "Full Changelog"
+   links, code blocks and PR/author suffixes are dropped. Dependency bumps (Dependabot, Renovate, `chore(deps)`)
+   become "Under the hood", CI/test/style commits are skipped, and any line with a CVE or GHSA ID is a security
+   item. None of that needs a model; a release made only of such lines makes no model call at all.
+2. **Labelled, not written.** The remaining lines go to the model in small batches (default 8k context). It returns
+   only `{id, category, short text, severity, notable}` per line, constrained by a JSON schema. Because a label
+   points at a line id, every claim cites a real line of the notes; there is no free-form quoting to verify or drop.
+   A line with explicit breaking wording (or under a "Breaking changes" / "Upgrade notes" heading) that comes back
+   labelled as something harmless is flagged for review. Ordinary words like "must" or "required" are not.
+3. **Built in code.** Tags, the security/breaking/migration lists, "Since your version" and "If you need to roll
+   back" are all assembled from those labels when a page is opened. They never go stale and cost no model calls.
+   Dependency manifest changes and image config changes are listed directly as facts.
+4. **Checked against your setup, once per app.** One local call per app looks at every security, breaking and
+   migration item in its pending releases with the app's sanitized profile. "Does not apply" and "might apply"
+   need an exact quote from the profile; anything unclear stays "applies".
 
-Every displayed model claim needs a matching source quote after whitespace/case normalization. Unsupported items and summaries are removed and logged. Long notes are chunked and merged. Logs include sanitized model output, prompt version, model/provider, input size, duration, retries and evidence results. A matching quote establishes that source text exists, not that the model interpreted it correctly; inspect the linked notes before deciding.
+Labels are cached per release text, prompt and model, and shared by every app that tracks the same upstream.
+Versioned prompts live in [ripe/prompts](ripe/prompts). Public-source labelling can use Ollama, Gemini or both
+(second opinion: the riskier label wins per line, and a disagreement on a risk is flagged). Profile analysis always
+uses local Ollama. Gemini receives only public release lines, the public app name and version.
+
+**Sharing a GPU.** Settings → *Context window* (default 8192) and *Keep model loaded for* (Ollama `keep_alive`,
+default `1m`) keep Ripe from holding VRAM other services need. Using the same model as Home Assistant avoids
+model swaps; `0` unloads right after each call. Ripe can also point at a different Ollama host than the one
+Home Assistant uses.
+
+Logs include sanitized model output, prompt version, model/provider, input size, duration, retries and any
+dropped or missing line ids.
 
 ### Detection limits
 
