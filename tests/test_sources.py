@@ -6,7 +6,7 @@ import pytest
 
 from ripe.models import AppRecord
 from ripe.sources.collector import (
-    CachedHTTP, DockerReader, SourceError, RegistryReader, github_repo,
+    CachedHTTP, DockerReader, SourceError, RegistryReader, disambiguate_ha_names, github_repo,
     github_releases, ha_records, ha_states, installed_unraid, parse_image,
     read_templates, usable_version_label,
 )
@@ -59,6 +59,8 @@ async def test_docker_only_allowed_get_and_no_env_persistence():
         seen.append((request.method, request.url.path))
         if request.url.path == '/containers/json':
             return httpx.Response(200, json=[{'Id':ident, 'Names':['/romm'], 'Image':'ghcr.io/rommapp/romm:latest', 'ImageID':image_id}])
+        if request.url.path == f'/containers/{ident}/json':
+            return httpx.Response(200, json={'Config': {'Env': ['TOKEN=secret', 'DB_PASSWORD=hunter2']}})
         if request.url.path.startswith('/images/'):
             return httpx.Response(200, json={'Created':'2026-10-01T00:00:00Z', 'RepoDigests':['ghcr.io/rommapp/romm@sha256:1234'], 'Config': {'Env':['TOKEN=secret'], 'Labels':{'org.opencontainers.image.version':'5.2.0','org.opencontainers.image.source':'https://github.com/rommapp/romm'}}})
         raise AssertionError(str(request.url))
@@ -70,9 +72,9 @@ async def test_docker_only_allowed_get_and_no_env_persistence():
                 await reader.read(path)
     assert apps[0].installed_version == '5.2.0'
     assert apps[0].upstream_repo == 'rommapp/romm'
-    assert 'secret' not in apps[0].model_dump_json()
+    assert 'secret' not in apps[0].model_dump_json() and 'hunter2' not in apps[0].model_dump_json()
     assert all(method == 'GET' for method, _ in seen)
-    assert len(seen) == 2
+    assert len(seen) == 3
 
 
 async def test_manual_repo_mapping_survives_redetection():
@@ -273,7 +275,7 @@ def _gh(tag, prerelease=False):
     return {'id': tag, 'tag_name': tag, 'body': 'notes', 'published_at': '2026-10-01T00:00:00Z', 'prerelease': prerelease}
 
 
-async def _collect(monkeypatch, tmp_path, apps, github=None, registry_digest='sha256:' + 'f' * 64):
+async def _collect(monkeypatch, tmp_path, apps, github=None, registry_digest='sha256:' + 'f' * 64, existing=None, settings=None):
     from ripe.models import Settings
     from ripe.sources import collector
     socket = tmp_path / 'docker.sock'
@@ -295,7 +297,7 @@ async def _collect(monkeypatch, tmp_path, apps, github=None, registry_digest='sh
         return original_client(*args, **kwargs)
     monkeypatch.setattr(collector.httpx, 'AsyncClient', make_client)
     cache = {}
-    return await collector.collect(Settings(), docker_socket=str(socket), unraid_version_file=str(tmp_path / 'no-version'), cache_get=cache.get, cache_set=cache.__setitem__)
+    return await collector.collect(settings or Settings(), docker_socket=str(socket), unraid_version_file=str(tmp_path / 'no-version'), cache_get=cache.get, cache_set=cache.__setitem__, existing_apps=existing)
 
 
 async def test_unmapped_latest_app_uses_digest_logic(monkeypatch, tmp_path):
@@ -357,12 +359,123 @@ async def test_malformed_ha_entity_only_fails_its_own_app(monkeypatch, tmp_path)
     assert {a.id for a in apps} == {'ha:update.bad', 'ha:update.ok'}
 
 
-async def test_docker_allowlist_excludes_container_inspect_and_version():
+async def test_docker_allowlist_excludes_everything_but_list_inspect_and_image():
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})), base_url='http://docker') as client:
         reader = DockerReader(client)
-        for path in ('/containers/' + 'a' * 64 + '/json', '/version'):
+        assert await reader.read('/containers/' + 'a' * 64 + '/json') == {}
+        for path in ('/containers/' + 'a' * 64 + '/exec', '/containers/' + 'a' * 64 + '/logs', '/containers/' + 'a' * 64 + '/json?size=1', '/version'):
             with pytest.raises(SourceError):
                 await reader.read(path)
+
+
+async def test_long_release_history_stops_at_installed_version():
+    pages = []
+    def handler(request):
+        page = int(request.url.params['page'])
+        pages.append(page)
+        start = 300 - (page - 1) * 100
+        return httpx.Response(200, json=[_gh(f'1.{minor}.0') for minor in range(start, start - 100, -1)])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await github_releases(CachedHTTP(client), 'o/a', 'docker:a', None, '1.150.0')
+    assert pages == [1, 2]
+    assert any(r.version == '1.150.0' for r in releases)
+
+
+async def test_long_unparseable_history_is_not_an_error():
+    def handler(request):
+        return httpx.Response(200, json=[_gh(f'nightly-{request.url.params["page"]}-{i}') for i in range(100)])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await github_releases(CachedHTTP(client), 'o/a', 'docker:a', None, '1.0.0')
+    assert len(releases) == 1000
+
+
+async def test_exhausted_page_limit_with_versions_is_an_error():
+    def handler(request):
+        page = int(request.url.params['page'])
+        return httpx.Response(200, json=[_gh(f'1.0.{(11 - page) * 100 - i}') for i in range(100)])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SourceError):
+            await github_releases(CachedHTTP(client), 'o/a', 'docker:a', None, '0.9.0')
+
+
+async def test_404_mapping_flagged_once_and_not_retried(monkeypatch, tmp_path):
+    from ripe.sources import collector
+    hits = []
+    def make(repo='HaveAGitGat/tdarr_express_be'):
+        return AppRecord(id='docker:tdarr', name='tdarr', source='docker', installed_version='1.0.0', upstream_repo=repo, image='ghcr.io/haveagitgat/tdarr:latest', detected={'image_source': 'https://github.com/HaveAGitGat/Tdarr'})
+    app = make()
+    apps, _, errors = await _collect_404(monkeypatch, tmp_path, [app], hits)
+    flagged = next(a for a in apps if a.id == 'docker:tdarr')
+    assert hits and flagged.detected['invalid_mapping']['status'] == 404
+    assert flagged.detected['invalid_mapping']['suggestion'] == 'HaveAGitGat/Tdarr'
+    assert 'mapping needs attention' in flagged.error
+    assert sum(e['source'] == 'docker:tdarr' for e in errors) == 1
+    # Next poll: same mapping is skipped entirely, with no new error entries.
+    hits.clear()
+    apps, _, errors = await _collect_404(monkeypatch, tmp_path, [make()], hits, existing=[flagged])
+    again = next(a for a in apps if a.id == 'docker:tdarr')
+    assert not hits and again.detected['invalid_mapping'] == flagged.detected['invalid_mapping']
+    assert 'mapping needs attention' in again.error
+    assert not any(e['source'] == 'docker:tdarr' for e in errors)
+    # A token change or an expired flag retries too.
+    hits.clear()
+    await _collect_404(monkeypatch, tmp_path, [make()], hits, existing=[flagged], token='x')
+    assert hits
+    # Replacing one token with another also retries, and the token is never stored.
+    hits.clear()
+    first = await _collect_404(monkeypatch, tmp_path, [make()], hits, token='tok-one')
+    stored = next(a for a in first[0] if a.id == 'docker:tdarr')
+    assert 'tok-one' not in str(stored.detected)
+    hits.clear()
+    await _collect_404(monkeypatch, tmp_path, [make()], hits, existing=[stored], token='tok-two')
+    assert hits
+    hits.clear()
+    stale = flagged.model_copy(deep=True)
+    stale.detected['invalid_mapping']['at'] -= 7 * 3600
+    await _collect_404(monkeypatch, tmp_path, [make()], hits, existing=[stale])
+    assert hits
+    hits.clear()
+    # Changing the mapping retries.
+    apps, _, _ = await _collect_404(monkeypatch, tmp_path, [make('HaveAGitGat/Tdarr')], hits, existing=[flagged])
+    assert hits
+
+
+async def _collect_404(monkeypatch, tmp_path, apps, hits, existing=None, token=None):
+    from ripe.models import Settings
+    from ripe.sources import collector
+    socket = tmp_path / 'docker.sock'
+    socket.touch()
+    async def docker_apps(self, *args, **kwargs):
+        return apps
+    async def no_unraid(*args, **kwargs):
+        return []
+    async def registry_meta(self, image, installed_digest, match_version=True):
+        return {}
+    monkeypatch.setattr(collector.DockerReader, 'apps', docker_apps)
+    monkeypatch.setattr(collector.RegistryReader, 'metadata', registry_meta)
+    monkeypatch.setattr(collector, 'unraid_releases', no_unraid)
+    def handler(request):
+        hits.append(request.url.path)
+        return httpx.Response(404, json={'message': 'Not Found'})
+    original_client = httpx.AsyncClient
+    def make_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+    monkeypatch.setattr(collector.httpx, 'AsyncClient', make_client)
+    return await collector.collect(Settings(), docker_socket=str(socket), unraid_version_file=str(tmp_path / 'none'), existing_apps=existing, github_token=token)
+
+
+async def test_backport_at_page_boundary_does_not_stop_early():
+    pages = []
+    def handler(request):
+        page = int(request.url.params['page'])
+        pages.append(page)
+        if page == 1:  # backport published late sits above the newer minor
+            return httpx.Response(200, json=[_gh('1.149.5')] + [_gh(f'1.150.{i}') for i in range(99, 0, -1)])
+        return httpx.Response(200, json=[_gh('1.150.0')] + [_gh(f'1.149.{i}') for i in range(4, -95, -1)][:99])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await github_releases(CachedHTTP(client), 'o/a', 'docker:a', None, '1.150.0')
+    assert 2 in pages and any(r.version == '1.150.0' for r in releases)
 
 
 def _registry(handler, **kwargs):
@@ -536,3 +649,160 @@ def test_official_image_without_digest_stays_tracked_if_seen_before():
     assert is_local_image('nginx:latest', None) is True
     assert is_local_image('nginx:latest', None, previously_tracked=True) is False
     assert is_local_image('nginx:latest', 'sha256:a') is False
+
+
+def _diff(value):
+    return [{'name': 'PHP', 'key': 'PHP_VERSION', 'installed': '8.2', 'latest': value}]
+
+
+async def test_image_diff_is_resolved_after_the_update_target_and_reused_only_for_the_same_target(monkeypatch, tmp_path):
+    from ripe.sources import collector
+    installed, target = 'sha256:' + 'a' * 64, 'sha256:' + 'f' * 64
+    seen = []
+    async def image_diff(self, image, digest, latest_version, ignore=()):
+        seen.append(latest_version)
+        return _diff('8.3')
+    monkeypatch.setattr(collector.RegistryReader, 'image_diff', image_diff)
+    def fresh():
+        return AppRecord(id='docker:a', name='a', source='docker', image='ghcr.io/o/a:1.0.0', installed_version='1.0.0',
+                         installed_digest=installed, upstream_repo='o/a')
+    # Pinned tag: update_available is False, but the upstream release is newer, and latest_version is known before the diff.
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=[_gh('2.0.0'), _gh('1.0.0')], registry_digest=installed)
+    first = apps[0]
+    assert seen == ['2.0.0'] and first.detected['image_diff'] == _diff('8.3')
+    # The fetch fails on the next poll: same installed and target digest keep the diff.
+    async def failing(self, *args, **kwargs):
+        raise collector.SourceError('Registry: HTTP 500')
+    monkeypatch.setattr(collector.RegistryReader, 'image_diff', failing)
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=[_gh('2.0.0'), _gh('1.0.0')], registry_digest=installed, existing=[first])
+    assert apps[0].detected['image_diff'] == _diff('8.3')
+    # The target moved on: the old diff says nothing about the new target and is dropped.
+    moved = first.model_copy(deep=True)
+    moved.detected['image_diff_for'] = {**moved.detected['image_diff_for'], 'latest_version': '1.5.0'}
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=[_gh('2.0.0'), _gh('1.0.0')], registry_digest=installed, existing=[moved])
+    assert 'image_diff' not in apps[0].detected
+
+
+async def test_moving_tag_diff_is_not_reused_for_a_new_target_digest(monkeypatch, tmp_path):
+    from ripe.sources import collector
+    installed = 'sha256:' + 'a' * 64
+    async def failing(self, *args, **kwargs):
+        raise collector.SourceError('Registry: HTTP 500')
+    monkeypatch.setattr(collector.RegistryReader, 'image_diff', failing)
+    def fresh():
+        return AppRecord(id='docker:a', name='a', source='docker', image='ghcr.io/o/a:latest', installed_digest=installed)
+    previous = fresh()
+    previous.detected.update(image_diff=_diff('8.3'), image_diff_for={'image': previous.image, 'installed_digest': installed,
+                                                                    'latest_digest': 'sha256:' + 'e' * 64, 'latest_version': None})
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], existing=[previous])
+    assert 'image_diff' not in apps[0].detected
+    previous.detected['image_diff_for']['latest_digest'] = 'sha256:' + 'f' * 64
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], existing=[previous])
+    assert apps[0].detected['image_diff'] == _diff('8.3')
+
+
+async def test_manifest_diff_fallback_needs_the_same_repo_base_and_head(monkeypatch, tmp_path):
+    from ripe.sources import collector
+    async def failing(*args, **kwargs):
+        raise collector.SourceError('GitHub: HTTP 500')
+    monkeypatch.setattr(collector, 'manifest_diff', failing)
+    gh = [_gh('3.0.0'), _gh('2.0.0'), _gh('1.0.0')]
+    def fresh():
+        return AppRecord(id='docker:a', name='a', source='docker', installed_version='1.0.0', upstream_repo='o/a')
+    changes = [{'file': 'requirements.txt', 'removed': ['a==1'], 'added': ['a==2']}]
+    previous = fresh()
+    previous.detected.update(manifest_diff=changes, manifest_diff_for={'repo': 'o/a', 'base': '1.0.0', 'head': '2.0.0'})
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=gh, existing=[previous])
+    assert 'manifest_diff' not in apps[0].detected  # a v1->v2 diff must not describe v1->v3
+    previous.detected['manifest_diff_for']['head'] = '3.0.0'
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=gh, existing=[previous])
+    assert apps[0].detected['manifest_diff'] == changes
+    previous.detected['manifest_diff_for']['repo'] = 'other/a'
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], github=gh, existing=[previous])
+    assert 'manifest_diff' not in apps[0].detected
+
+
+def test_wants_image_diff_for_moving_tags_and_newer_pinned_releases():
+    from ripe.sources.collector import wants_image_diff
+    assert wants_image_diff(AppRecord(id='d:a', name='a', source='docker', update_available=True))
+    assert wants_image_diff(AppRecord(id='d:a', name='a', source='docker', update_available=None))
+    pinned = AppRecord(id='d:a', name='a', source='docker', update_available=False, installed_version='1.0.0', latest_version='2.0.0')
+    assert wants_image_diff(pinned)
+    pinned.latest_version = '1.0.0'
+    assert not wants_image_diff(pinned)
+    assert not wants_image_diff(AppRecord(id='d:a', name='a', source='docker', update_available=False))
+
+
+async def test_image_diff_rate_limit_keeps_last_diff_and_reports_status(monkeypatch, tmp_path):
+    from ripe.sources import collector
+    installed = 'sha256:' + 'a' * 64
+    async def limited(self, *args, **kwargs):
+        raise collector.RateLimited('Registry: rate limited', 5)
+    monkeypatch.setattr(collector.RegistryReader, 'image_diff', limited)
+    def fresh():
+        return AppRecord(id='docker:a', name='a', source='docker', image='ghcr.io/o/a:latest', installed_digest=installed)
+    previous = fresh()
+    previous.detected.update(image_diff=_diff('8.3'), image_diff_for={'image': previous.image, 'installed_digest': installed,
+                                                                    'latest_digest': 'sha256:' + 'f' * 64, 'latest_version': None})
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [fresh()], existing=[previous])
+    assert 'rate limited' in apps[0].detected['registry_status']
+    assert apps[0].detected['image_diff'] == _diff('8.3')
+
+
+def test_ha_duplicate_update_titles_are_disambiguated():
+    def state(entity, friendly, title):
+        return {"entity_id": entity, "state": "on", "attributes": {"title": title, "friendly_name": friendly, "installed_version": "1", "latest_version": "2"}}
+    states = [state("update.lamp_firmware", "Lamp Firmware", "Cync Full Color A19 Firmware"),
+              state("update.desk_firmware", "Desk Firmware", "Cync Full Color A19 Firmware"),
+              state("update.other", "Other", "Unique Title")]
+    # collect() parses one entity at a time, so mirror that here.
+    def collected(items):
+        apps = [a for s in items for a in ha_records([s], {}, {})[0]]
+        disambiguate_ha_names(apps, items)
+        return [a.name for a in apps]
+    assert collected(states) == ["Lamp Firmware", "Desk Firmware", "Unique Title"]
+    same = [state("update.a", "Dyson Device Firmware", "Dyson Device Firmware"), state("update.b", "Dyson Device Firmware", "Dyson Device Firmware")]
+    assert collected(same) == ["Dyson Device Firmware (update.a)", "Dyson Device Firmware (update.b)"]
+
+
+def test_ha_shared_friendly_names_fall_back_to_entity_ids():
+    def state(entity):
+        return {"entity_id": entity, "state": "on", "attributes": {"title": "Device Firmware", "friendly_name": "Lamp Firmware", "installed_version": "1", "latest_version": "2"}}
+    states = [state("update.a"), state("update.b")]
+    apps = [a for s in states for a in ha_records([s], {}, {})[0]]
+    disambiguate_ha_names(apps, states)
+    assert [a.name for a in apps] == ["Device Firmware (update.a)", "Device Firmware (update.b)"]
+
+
+async def test_stopped_ignored_and_merged_apps_are_not_polled(monkeypatch, tmp_path):
+    def app(name, **extra):
+        return AppRecord(id='docker:' + name, name=name, source='docker', image=f'ghcr.io/o/{name}:latest', installed_digest='sha256:' + '1' * 64, **extra)
+    live, stopped, ignored = app('live', state='running'), app('stopped', state='exited'), app('ign')
+    previous = ignored.model_copy(update={'ignored': True})
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [live, stopped, ignored], existing=[previous])
+    by_id = {a.id: a for a in apps}
+    assert by_id['docker:live'].latest_digest and not by_id['docker:stopped'].latest_digest and not by_id['docker:ign'].latest_digest
+    assert by_id['docker:ign'].ignored
+
+
+async def test_stopped_container_is_polled_once_included(monkeypatch, tmp_path):
+    from ripe.models import Settings
+    from ripe.sources import collector
+    stopped = AppRecord(id='docker:stopped', name='stopped', source='docker', image='ghcr.io/o/stopped:latest', installed_digest='sha256:' + '1' * 64, state='exited')
+    apps, _, _ = await _collect(monkeypatch, tmp_path, [stopped], settings=Settings(include_stopped=True))
+    assert next(a for a in apps if a.id == 'docker:stopped').latest_digest
+
+
+async def test_concurrent_identical_lookups_share_one_request():
+    import asyncio
+    from ripe.sources.collector import CachedHTTP
+    hits = []
+    async def handler(request):
+        hits.append(str(request.url))
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json=[{'tag_name': '1.0.0'}])
+    cache = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        http = CachedHTTP(client, cache.get, cache.__setitem__)
+        results = await asyncio.gather(*(http.get('https://api.github.com/repos/o/r/releases') for _ in range(5)))
+    assert len(hits) == 1 and all(r == results[0] for r in results)

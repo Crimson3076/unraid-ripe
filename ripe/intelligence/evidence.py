@@ -1,172 +1,112 @@
-"""Strict model schemas plus verbatim citation and completeness checks."""
+"""Strict model schemas, and the checks that turn model labels into evidence-backed classifications."""
 from __future__ import annotations
 import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
-Tag = Literal['bugfix', 'security', 'breaking', 'migration', 'big_feature', 'deprecation', 'performance', 'docs_only']
+Category = Literal['breaking', 'migration', 'security', 'deprecation', 'feature', 'fix',
+                   'performance', 'under_the_hood', 'docs', 'skip']
+Severity = Literal['none', 'low', 'medium', 'high', 'critical']
+RISK = ('breaking', 'migration', 'security')
+# Higher wins when two providers label the same item differently: never lose a risk.
+PRIORITY = {c: n for n, c in enumerate(('skip', 'docs', 'under_the_hood', 'performance', 'fix', 'feature',
+                                        'deprecation', 'migration', 'breaking', 'security'))}
+TAG_FOR = {'fix': 'bugfix', 'security': 'security', 'breaking': 'breaking', 'migration': 'migration',
+           'deprecation': 'deprecation', 'performance': 'performance'}
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
-class SecurityItem(Strict):
-    description: str
-    severity: Literal['low', 'medium', 'high', 'critical']
-    requires: str
-    evidence: str
 
-class BreakingItem(Strict):
-    description: str
-    action_needed: str
-    evidence: str
+class LabelItem(Strict):
+    id: int
+    category: Category
+    text: str
+    severity: Severity
+    notable: bool
 
-class MigrationItem(Strict):
-    description: str
-    steps: list[str]
-    evidence: str
 
-class FeatureItem(Strict):
-    description: str
-    evidence: str
+class LabelBatch(Strict):
+    items: list[LabelItem]
 
-class KeywordAddress(Strict):
-    term: str
-    quote: str
-    matters: bool
-    why: str
 
-class Classification(Strict):
-    summary: str
-    summary_evidence: str
-    tags: list[Tag]
-    tag_evidence: dict[str, str]
-    security: list[SecurityItem]
-    breaking: list[BreakingItem]
-    migration: list[MigrationItem]
-    big_features: list[FeatureItem]
-    keyword_hits_addressed: list[KeywordAddress]
-    confidence: Literal['low', 'medium', 'high']
-
-class ApplicabilityItem(Strict):
-    kind: Literal['security', 'breaking', 'migration']
-    index: int = Field(ge=0)
+class AppliesItem(Strict):
+    id: int = Field(ge=0)
     status: Literal['applies', 'might_apply', 'does_not_apply']
     reason: str
-    evidence: str
     profile_evidence: str
 
-class Applicability(Strict):
-    items: list[ApplicabilityItem]
 
-KEYWORDS = re.compile(r'\bbreaking\b|\bmigration\b|\bmigrat\w*|\bdeprecat\w*|\bremoved\b|\bsecurity\b|\bCVE-[\w-]*|\bvulnerab\w*|\brequired\b|\bmust\b', re.I)
+class AppliesBatch(Strict):
+    items: list[AppliesItem]
 
 
 def normalise(text: str) -> str:
-    return ' '.join(text.casefold().split())
+    return ' '.join(str(text or '').casefold().split())
 
 
 def has_evidence(quote: str, source: str) -> bool:
     return bool(normalise(quote)) and normalise(quote) in normalise(source)
 
 
-def keyword_warnings(notes: str, addressed: list[dict]) -> list[dict]:
-    """Coverage is per occurrence, not just a keyword name anywhere in a reply."""
-    source = normalise(notes)
-    ranges: list[tuple[int, int, str]] = []
-    for item in addressed:
-        quote = normalise(item.get('quote', ''))
-        term = normalise(item.get('term', ''))
-        if not quote or not term or term not in quote or not has_evidence(quote, source):
-            continue
-        offset = 0
-        while (start := source.find(quote, offset)) >= 0:
-            ranges.append((start, start + len(quote), term))
-            offset = start + max(1, len(quote))
-    warnings = []
-    seen = set()
-    for hit in KEYWORDS.finditer(source):
-        if any(left <= hit.start() and right >= hit.end() and normalise(hit.group()).startswith(term) for left, right, term in ranges):
-            continue
-        line = source[max(0, hit.start() - 100):min(len(source), hit.end() + 180)]
-        key = (hit.group().casefold(), line)
-        if key not in seen:
-            seen.add(key)
-            warnings.append({'term': hit.group(), 'quote': line,
-                             'message': f'Mentions {hit.group()}, not addressed by the model, worth a look'})
-    return warnings
-
-
-def verify_classification(model: Classification, notes: str) -> tuple[dict, list[str]]:
-    result = model.model_dump()
+def verify_labels(batch: LabelBatch, allowed: set[int]) -> tuple[dict[int, dict], list[str]]:
+    """Keep the first label per known id. Unknown ids and repeats are dropped and reported."""
+    labels: dict[int, dict] = {}
     dropped: list[str] = []
-    if not has_evidence(result['summary_evidence'], notes):
-        result['summary'] = ''
-        result['summary_evidence'] = ''
-        dropped.append('summary')
-    for kind in ('security', 'breaking', 'migration', 'big_features'):
-        retained = []
-        for index, item in enumerate(result[kind]):
-            if has_evidence(item['evidence'], notes):
-                retained.append(item)
-            else:
-                dropped.append(f'{kind}[{index}]')
-        result[kind] = retained
-    valid_tags = {}
-    for tag in result['tags']:
-        quote = result['tag_evidence'].get(tag, '')
-        if has_evidence(quote, notes):
-            valid_tags[tag] = quote
+    for item in batch.items:
+        if item.id not in allowed:
+            dropped.append(f'unknown_id:{item.id}')
+        elif item.id in labels:
+            dropped.append(f'duplicate_id:{item.id}')
         else:
-            dropped.append('tag:' + tag)
-    # Structured severe tags must cite an actual retained corresponding item.
-    for tag, kind in (('security', 'security'), ('breaking', 'breaking'), ('migration', 'migration'), ('big_feature', 'big_features')):
-        if tag in valid_tags and not result[kind]:
-            del valid_tags[tag]
-            dropped.append('tag_without_item:' + tag)
-    result['tags'] = list(valid_tags)
-    result['tag_evidence'] = valid_tags
-    addressed = []
-    for index, item in enumerate(result['keyword_hits_addressed']):
-        if has_evidence(item['quote'], notes) and normalise(item['term']) in normalise(item['quote']):
-            addressed.append({**item, 'evidence': item['quote']})
-        else:
-            dropped.append(f'keyword_hits_addressed[{index}]')
-    result['keyword_hits_addressed'] = addressed
-    result['keyword_warnings'] = keyword_warnings(notes, addressed)
-    result['status'] = 'ok'
-    return result, dropped
+            labels[item.id] = item.model_dump()
+    dropped += [f'missing_id:{i}' for i in sorted(allowed - set(labels))]
+    return labels, dropped
+
+
+def keyword_warnings(items: list[dict]) -> list[dict]:
+    """Only lines with explicit breaking wording (or under a breaking/upgrade heading) that ended up labelled
+    as something harmless, or not labelled at all. Ordinary words like "must" or "required" never warn."""
+    warnings = []
+    for item in items:
+        if item.get('risky') and item.get('category') not in ('breaking', 'migration', 'deprecation', 'security'):
+            term = 'breaking' if re.search(r'\bbreaking\b', item['evidence'], re.I) else (item.get('section') or 'upgrade notes')
+            state = 'was not labelled' if item.get('category') is None else f"was labelled {item['category'].replace('_', ' ')}"
+            warnings.append({'term': term, 'quote': item['evidence'],
+                             'message': f'A line that reads like a breaking change {state}; worth a look'})
+    return warnings
 
 
 def conservative_applicability(classification: dict | None) -> list[dict]:
     return [{'kind': kind, 'index': i, 'status': 'applies', 'reason': '',
              'evidence': '', 'profile_evidence': '', 'verified': False}
-            for kind in ('security', 'breaking', 'migration')
+            for kind in RISK
             for i, _ in enumerate((classification or {}).get(kind, []))]
 
 
-def verify_applicability(model: Applicability, classification: dict, notes: str, profile: str) -> tuple[list[dict], list[str]]:
-    output = {(item['kind'], item['index']): item for item in conservative_applicability(classification)}
-    dropped = []
-    seen = set()
-    for item in model.items:
-        key = (item.kind, item.index)
-        if key not in output:
-            dropped.append(f'unknown_item:{item.kind}[{item.index}]')
+def verify_applicability(batch: AppliesBatch, refs: dict[int, tuple[str, str, int, str]],
+                         profile: str) -> tuple[dict[tuple[str, str, int], dict], list[str]]:
+    """refs maps a request id to (release_id, kind, index, release evidence). Exclusions need a real profile quote;
+    a repeated id fails closed to "applies"."""
+    output: dict[tuple[str, str, int], dict] = {}
+    dropped: list[str] = []
+    seen: set[int] = set()
+    for item in batch.items:
+        if item.id not in refs:
+            dropped.append(f'unknown_id:{item.id}')
             continue
-        if key in seen:
-            # Conflicting repeated indices must never silently dismiss a real risk.
-            output[key] = next((entry for entry in conservative_applicability(classification)
-                                if (entry['kind'], entry['index']) == key), output.get(key))
-            dropped.append(f'duplicate:{item.kind}[{item.index}]')
+        release_id, kind, index, quote = refs[item.id]
+        key = (release_id, kind, index)
+        if item.id in seen:
+            output.pop(key, None)
+            dropped.append(f'duplicate_id:{item.id}')
             continue
-        seen.add(key)
-        original = classification[item.kind][item.index]
-        # Both citations must be present and the release quote must substantiate
-        # this specific risk, not an unrelated sentence in the release notes.
-        if (has_evidence(item.evidence, notes)
-            and (has_evidence(item.evidence, original['evidence']) or has_evidence(original['evidence'], item.evidence))
-            and has_evidence(item.profile_evidence, profile)):
-            output[key] = {**item.model_dump(), 'verified': True}
-        else:
-            dropped.append(f'evidence:{item.kind}[{item.index}]')
-    return list(output.values()), dropped
+        seen.add(item.id)
+        quoted = has_evidence(item.profile_evidence, profile)
+        if item.status != 'applies' and not quoted:
+            dropped.append(f'profile_evidence:{item.id}')
+            continue
+        output[key] = {'kind': kind, 'index': index, 'status': item.status, 'reason': ' '.join(item.reason.split())[:400],
+                       'evidence': quote, 'profile_evidence': item.profile_evidence if quoted else '', 'verified': True}
+    return output, dropped

@@ -1,6 +1,9 @@
 """LAN-only Stage 1 API and pages. No install/update/exec endpoints exist."""
 from __future__ import annotations
 import asyncio
+import base64
+import binascii
+import hmac
 import os
 import re
 from contextlib import asynccontextmanager, suppress
@@ -19,9 +22,33 @@ from .config import Runtime, checked_url
 from .models import Settings, Profile
 from .service import Coordinator
 from .intelligence import sanitize_profile, local_model_url
+from .autoprofile import edited_origin
 from .notifications import Notifier, is_quiet
 
 PACKAGE = Path(__file__).parent
+# Read-only pages that stay open when RIPE_UI_TOKEN is set; everything else needs the token.
+OPEN_READS = ('/', '/health', '/static', '/apps', '/api/dashboard', '/api/apps', '/api/poll/status')
+
+
+def token_ok(request: Request, token: str) -> bool:
+    """Accept the token as a Bearer token or as the HTTP Basic password (any username)."""
+    kind, _, value = request.headers.get('authorization', '').partition(' ')
+    value = value.strip()
+    if kind.lower() == 'basic':
+        try:
+            value = base64.b64decode(value, validate=True).decode().partition(':')[2]
+        except (binascii.Error, UnicodeDecodeError):
+            return False
+    elif kind.lower() != 'bearer':
+        return False
+    return hmac.compare_digest(value.encode(), token.encode())
+
+
+def needs_token(request: Request) -> bool:
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        return True
+    path = request.url.path
+    return not any(path == p or path.startswith(p + '/') for p in OPEN_READS)
 
 
 def validate_settings(data: dict, current: Settings) -> Settings:
@@ -48,6 +75,9 @@ def validate_settings(data: dict, current: Settings) -> Settings:
         raise ValueError('Use a Home Assistant script entity ID')
     if settings.notifications_enabled and not settings.notification_script:
         raise ValueError('Configure a Home Assistant script before enabling notifications')
+    for path in (settings.npm_database_path,settings.cloudflared_config_path):
+        if path and (not re.fullmatch(r'/[\w.\- /]{1,300}',path) or '..' in path.split('/')):
+            raise ValueError('Use an absolute path to a mounted file')
     if len(settings.notification_channel)>100:
         raise ValueError('Notification channel is too long')
     if any(not re.fullmatch(r'[a-zA-Z0-9_.:/-]{1,100}',m) for m in (settings.local_model,settings.gemini_model)):
@@ -72,7 +102,7 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                     with suppress(asyncio.CancelledError):
                         await task
             manager.close()
-    app = FastAPI(title='Ripe',version='0.1.0',lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title='Ripe',version=__version__,lifespan=lifespan, docs_url=None, redoc_url=None)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -82,6 +112,10 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
 
     @app.middleware('http')
     async def protect(request: Request, call_next):
+        token = request.app.state.manager.runtime.ui_token
+        if token and needs_token(request) and not token_ok(request, token):
+            return JSONResponse({'detail':'Authentication required'}, status_code=401,
+                                headers={'WWW-Authenticate':'Basic realm="Ripe", charset="UTF-8"'})
         try:
             if int(request.headers.get('content-length', '0')) > 262144:
                 return JSONResponse({'detail':'Request too large'}, status_code=413)
@@ -147,9 +181,11 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         if set(data)-set(Profile.model_fields):
             raise HTTPException(422,'Unknown profile field')
         try:
-            profile = sanitize_profile(Profile.model_validate({**app_record.profile.model_dump(),**data}))
+            profile = sanitize_profile(Profile.model_validate({**app_record.profile.model_dump(),**data,'origin':app_record.profile.origin}))
         except ValueError:
             raise HTTPException(422,'Invalid profile') from None
+        # Whatever the user changed is theirs from now on; later scans leave it alone.
+        profile.origin = edited_origin(app_record.profile,profile)
         manager.mark_changed(app_id)
         manager.store.set('profile:'+app_id,profile.model_dump(mode='json'))
         app_record.profile = profile
@@ -162,6 +198,35 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
             manager.store.save_release(release)
         manager.request_poll()
         return {'profile':profile,'sanitized':True}
+
+    def ignore_scope(data: dict) -> str:
+        scope = data.get('scope')
+        if scope not in ('app', 'version'):
+            raise HTTPException(422, 'Choose to ignore the app or its current version')
+        return scope
+
+    @app.post('/api/apps/{app_id}/ignore')
+    async def ignore(request: Request, app_id: str, data: dict = Body(...)):
+        try:
+            record = request.app.state.manager.set_ignore(app_id, ignore_scope(data), True)
+        except KeyError:
+            raise HTTPException(404, 'App not found') from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {'ignored': record.ignored, 'ignored_version': record.ignored_version}
+
+    @app.delete('/api/apps/{app_id}/ignore')
+    async def unignore(request: Request, app_id: str, scope: str = ''):
+        try:
+            record = request.app.state.manager.set_ignore(app_id, ignore_scope({'scope': scope}), False)
+        except KeyError:
+            raise HTTPException(404, 'App not found') from None
+        return {'ignored': record.ignored, 'ignored_version': record.ignored_version}
+
+    @app.post('/api/auto-profiles/review')
+    async def review_auto_profiles(request:Request):
+        request.app.state.manager.review_auto_profiles()
+        return {'reviewed':True}
 
     @app.patch('/api/apps/{app_id}/mapping')
     async def mapping(request:Request,app_id:str,data:dict=Body(...)):
@@ -282,7 +347,10 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         except ValueError as exc:
             # Pydantic messages can echo submitted secrets; only return fixed text.
             raise HTTPException(422,'Invalid settings: use valid timezone, HH:MM times, local model URL and complete soak tiers') from None
+        was_included = manager.settings().include_stopped
         manager.store.save_settings(updated)
+        if updated.include_stopped and not was_included:
+            manager.request_poll()  # containers that were skipped need their first lookup
         return updated
 
     @app.post('/api/poll',status_code=202)
@@ -290,6 +358,10 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         manager=request.app.state.manager
         accepted=manager.request_poll()
         return {'status':'started' if accepted else ('demo' if manager.demo else 'already running')}
+
+    @app.get('/api/poll/status')
+    async def poll_status(request:Request):
+        return request.app.state.manager.poll_status()
 
     @app.get('/api/logs')
     async def logs(request:Request):

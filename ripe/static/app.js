@@ -10,6 +10,7 @@
     sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
     refresh:'<path d="M20 8a8 8 0 0 0-14-2L3 9m0-6v6h6M4 16a8 8 0 0 0 14 2l3-3m0 6v-6h-6"/>',
     check:'<path d="m5 12 4 4L19 6"/>',
+    plus:'<path d="M12 5v14M5 12h14"/>',
     book:'<path d="M12 5c-3-2-6-2-9-1v15c3-1 6-1 9 1 3-2 6-2 9-1V4c-3-1-6-1-9 1Zm0 0v15"/>',
     clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
@@ -60,6 +61,7 @@
     if(!response.ok){let message=data.detail || data.message || `Request failed (${response.status}).`;if(Array.isArray(message))message=message.map(x=>`${x.loc?.slice(1).join('.') || 'Value'}: ${x.msg || 'invalid'}`).join('; ');if(typeof message==='object')message=JSON.stringify(message);throw new Error(message);}
     return data;
   }
+  function ageOf(value) {const ms=Date.now()-new Date(value).valueOf();if(!Number.isFinite(ms)||ms<0)return'unknown';const m=Math.floor(ms/60000);if(m<60)return m+'m';const hr=Math.floor(m/60);return hr<48?hr+'h':Math.floor(hr/24)+'d';}
   function date(value, includeTime=false) {if(!value)return'Unknown date';const d=new Date(value);if(!Number.isFinite(d.valueOf()))return'Unknown date';try{return new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric',...(includeTime?{hour:'numeric',minute:'2-digit'}:{}),timeZone:zone}).format(d);}catch{return d.toLocaleDateString();}}
   function safeURL(value) {try{const u=new URL(value);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password ? u.href : null;}catch{return null;}}
   function sourceLink(value, label='Source notes') {const url=safeURL(value);return url?`<a href="${h(url)}" target="_blank" rel="noopener noreferrer">${h(label)} ${icon('external')}</a>`:'';}
@@ -70,23 +72,81 @@
   function statusLabel(view) {return view.status==='waiting' && Number.isFinite(view.days_remaining) ? `${view.days_remaining} ${view.days_remaining===1?'day':'days'} to go` : view.status_label || labels[view.status];}
   function hardSignals(signals) {return (signals||[]).map(s=>`<div class="hard-signal">${icon('alert')}${h(s)}</div>`).join('');}
   function needsMapping(app) {return Boolean(app.detected?.mapping_hint)&&!app.upstream_repo;}
-  function appCard(view) {const app=view.app;const quotes={};for(const release of view.pending||[]){const c=release.classification||{};for(const tag of c.tags||[]){if(!quotes[tag]&&hasEvidence(c.tag_evidence?.[tag],release.notes))quotes[tag]=`${release.version}: ${c.tag_evidence[tag]}`;}}return `<a class="app-card" href="/apps/${encodeURIComponent(app.id)}"><div class="app-card-top">${avatar(app)}<div class="app-card-title"><h3>${h(app.name)}</h3><div class="app-source">${h(sources[app.source]||app.source)}</div></div><span class="card-chevron">${icon('chevron')}</span></div><div class="card-status">${chip(view.status,statusLabel(view))}<span class="behind">${view.releases_behind?`${h(view.releases_behind)} ${view.releases_behind===1?'release':'releases'} behind`:view.status==='up_to_date'?'All caught up':''}</span></div>${versions(view)}<p class="card-reason">${h(view.reason || app.error || 'Open the release notes for details.')}</p>${app.latest_only?`<div class="hard-signal">${icon('box')}Latest only · ${app.image_changed_at?'image changed '+h(date(app.image_changed_at)):'no versioned target available'}</div>`:''}${view.hard_signals?.length?hardSignals(view.hard_signals.slice(0,2)):''}${needsMapping(app)?`<div class="mapping-hint" role="link" tabindex="0" data-href="/apps/${encodeURIComponent(app.id)}#profile">${icon('help')}No release notes source. Choose a GitHub repo in the app profile.</div>`:''}<div class="tag-list">${tagChips(view.tags,quotes)}</div></a>`;}
+  function versionLine(view) {
+    const app=view.app,installed=app.installed_version||'Unknown',latest=view.latest_version||app.latest_version,target=view.recommended_version||latest;
+    if(view.status==='up_to_date'||!latest||latest===installed)return `<div class="version-line"><span>${h(installed)}</span></div>`;
+    return `<div class="version-line"><span>${h(installed)}</span><span class="version-arrow" aria-label="to">→</span><strong class="target-value">${h(target)}</strong>${target!==latest?`<span class="muted">· latest ${h(latest)}</span>`:''}</div>`;
+  }
+  function appCard(view,compact=false) {
+    const app=view.app;const quotes=view.tag_quotes||{};
+    const behind=view.releases_behind?` · ${h(view.releases_behind)} ${view.releases_behind===1?'release':'releases'} behind`:'';
+    const latestOnly=app.latest_only?`<div class="hard-signal">${icon('box')}Latest only · ${app.image_changed_at?'image changed '+h(date(app.image_changed_at)):'no versioned target available'}</div>`:'';
+    const mapping=needsMapping(app)?`<div class="mapping-hint" role="link" tabindex="0" data-href="/apps/${encodeURIComponent(app.id)}#profile">${icon('help')}No release notes source. Choose a GitHub repo in the app profile.</div>`:'';
+    return `<a class="app-card${compact?' compact':''}" href="/apps/${encodeURIComponent(app.id)}"><div class="app-card-top">${avatar(app)}<div class="app-card-title"><h3>${h(app.name)}</h3><div class="app-source">${h(sources[app.source]||app.source)}${behind}</div></div>${chip(view.status,statusLabel(view))}</div>${versionLine(view)}<p class="card-reason">${h(view.rollup?.headline || view.reason || app.error || 'Open the release notes for details.')}</p>${compact?'':latestOnly+(view.hard_signals?.length?hardSignals(view.hard_signals.slice(0,2)):'')}${mapping}${compact||!tagChips(view.tags,quotes)?'':`<div class="tag-list">${tagChips(view.tags,quotes)}</div>`}${sidecarList(view)}</a>`;
+  }
+  function sidecarList(view) {
+    const side=view.sidecars||[];if(!side.length)return '';
+    return `<div class="sidecars"><div class="sidecars-title">Supporting containers (${side.length})</div><ul>${side.map(c=>`<li><span class="sidecar-name">${h(c.app.name)}</span><span class="sidecar-version">${h(c.app.installed_version||'Unknown')}${c.latest_version&&c.latest_version!==c.app.installed_version?' → '+h(c.latest_version):''}</span>${chip(c.status,statusLabel(c))}</li>`).join('')}</ul></div>`;
+  }
+  function ignoreButtons(view,className='ignore-actions') {
+    const app=view.app,id=h(app.id);
+    const target=view.latest_version||app.latest_digest;
+    const version=app.ignored_version?`<button class="button secondary small" type="button" data-undo="version" data-id="${id}">Show this version again</button>`:(view.status!=='up_to_date'&&target?`<button class="button secondary small" type="button" data-ignore="version" data-id="${id}">Ignore this version</button>`:'');
+    const whole=app.ignored?`<button class="button secondary small" type="button" data-undo="app" data-id="${id}">Stop ignoring this app</button>`:`<button class="button secondary small" type="button" data-ignore="app" data-id="${id}">Ignore this app</button>`;
+    return `<div class="${className}">${whole}${version}</div>`;
+  }
+  const attention=v=>['recommended_now','read_first'].includes(v.status)||(v.tags||[]).some(t=>['security','breaking'].includes(t));
+  const sectionInfo={firmware:{name:'Device firmware',icon:'server'},cards:{name:'Home Assistant cards & integrations',icon:'box'}};
+  const sectionOpen={};
+  function collapsible(key,title,count,body,open) {
+    return `<details class="collapse-group" data-section="${h(key)}"${open?' open':''}><summary class="tier-heading">${h(title)} (${count})</summary>${body}</details>`;
+  }
+  function ignoredPanel(list) {
+    if(!list.length)return '';
+    const rows=list.map(item=>`<li><a href="/apps/${encodeURIComponent(item.id)}">${h(item.name)}</a> <span class="muted">${item.scope==='version'?'version '+h(item.version)+' hidden':'ignored'}</span> <button class="button secondary small" type="button" data-undo="${h(item.scope)}" data-id="${h(item.id)}">Undo</button></li>`).join('');
+    return collapsible('ignored','Ignored',list.length,`<ul class="ignored-list">${rows}</ul>`,sectionOpen.ignored??false);
+  }
+  async function changeIgnore(button) {
+    const undo=Boolean(button.dataset.undo),scope=button.dataset.undo||button.dataset.ignore,id=encodeURIComponent(button.dataset.id);
+    button.disabled=true;
+    try{
+      if(undo)await api(`/api/apps/${id}/ignore?scope=${scope}`,{method:'DELETE'});
+      else await api(`/api/apps/${id}/ignore`,{method:'POST',body:JSON.stringify({scope})});
+      toast(undo?'Restored.':scope==='app'?'App ignored. Undo it from the Ignored list.':'This version is hidden until a newer one appears.');
+      if(page==='app')await loadDetail();else await loadDashboard(true);
+    }catch(e){errorAt(page==='app'?'#detail-error':'#dashboard-error',e);button.disabled=false;}
+  }
+  const ignoreClick=e=>{const button=e.target.closest?.('[data-ignore],[data-undo]');if(!button)return;e.preventDefault();e.stopPropagation();void changeIgnore(button);};
+  const queueOrder={recommended_now:0,read_first:1,ripe:2};
+  const filterOf={all:()=>true,attention:v=>['recommended_now','read_first','unknown'].includes(v.status),needs_mapping:v=>needsMapping(v.app)};
+  const matches=(v,key)=>(filterOf[key]||(x=>x.status===key))(v);
   function renderGroups() {
     if(!dashboardData)return;
     const all=dashboardData.apps||[];
-    const filtered=all.filter(v=>{
-      const status=filter==='all'||(filter==='needs_mapping'?needsMapping(v.app):filter==='attention'?['recommended_now','read_first','unknown'].includes(v.status):v.status===filter);
-      const search=`${v.app.name} ${v.app.image||''} ${v.app.upstream_repo||''}`.toLowerCase().includes(appSearch);
-      return status && search;
-    });
-    $('#empty-state').hidden=all.length!==0;
-    const groups=Object.keys(tiers).map(tier=>{
-      const values=filtered.filter(v=>(v.app.profile?.tier||'general')===tier);
-      if(!values.length)return'';
-      const info=tiers[tier];
-      return `<section class="tier-group"><h3 class="tier-heading">${icon(info.icon)}${h(info.name)}<span class="count-pill">${values.length}</span><span class="tier-description">${h(info.description)}</span></h3><div class="app-grid">${values.map(appCard).join('')}</div></section>`;
-    }).join('');
-    $('#app-groups').innerHTML=groups|| (all.length?'<div class="no-results">No applications match this view. Try another filter or search.</div>':'');
+    const filtered=all.filter(v=>matches(v,filter)&&`${v.app.name} ${v.app.image||''} ${v.app.upstream_repo||''}`.toLowerCase().includes(appSearch));
+    $('#empty-state').hidden=all.length!==0||(dashboardData.ignored||[]).length!==0;
+    $$('[data-count]').forEach(el=>{const n=all.filter(v=>matches(v,el.dataset.count)).length;el.textContent=n?String(n):'';});
+    const grid=(values,compact)=>`<div class="app-grid${compact?' compact-grid':''}">${values.map(v=>appCard(v,compact)).join('')}</div>`;
+    const main=filtered.filter(v=>!v.app.section);
+    let body;
+    if(filter==='all'){
+      // One ordered queue of what needs a decision, then everything that can wait, collapsed.
+      const act=main.filter(v=>v.status in queueOrder).sort((a,b)=>queueOrder[a.status]-queueOrder[b.status]);
+      const waiting=main.filter(v=>v.status==='waiting').sort((a,b)=>(a.days_remaining??999)-(b.days_remaining??999));
+      const unknown=main.filter(v=>v.status==='unknown'),current=main.filter(v=>v.status==='up_to_date');
+      body=(act.length?`<section class="queue-group"><h3 class="tier-heading">${icon('alert')}Needs you<span class="count-pill">${act.length}</span></h3>${grid(act,false)}</section>`
+        :(main.length?`<div class="all-clear">${icon('check')}<div><strong>Nothing needs you right now.</strong><span class="muted">${waiting.length?`${waiting.length} still ripening.`:'Everything is current.'}</span></div></div>`:''))
+        +(waiting.length?collapsible('waiting','Still ripening',waiting.length,grid(waiting,true),sectionOpen.waiting??waiting.length<=6):'')
+        +(unknown.length?collapsible('unknown','Can’t tell yet',unknown.length,grid(unknown,true),sectionOpen.unknown??false):'')
+        +(current.length?collapsible('current','Up to date',current.length,grid(current,true),sectionOpen.current??false):'');
+    } else {
+      body=main.length?grid(main,false):'';
+    }
+    const extra=Object.entries(sectionInfo).map(([key,info])=>{
+      const values=filtered.filter(v=>v.app.section===key);
+      return values.length?collapsible(key,info.name,values.length,grid(values,true),sectionOpen[key]??values.some(attention)):'';
+    }).join('')+(filter==='all'?ignoredPanel(dashboardData.ignored||[]):'');
+    $('#app-groups').innerHTML=(body+extra)|| (all.length?'<div class="no-results">No applications match this view. Try another filter or search.</div>':'');
     $$('[data-filter]').forEach(b=>{b.classList.toggle('active',b.dataset.filter===filter);b.setAttribute('aria-pressed',String(b.dataset.filter===filter));});
   }
   function renderIntegrations(value) {
@@ -99,24 +159,128 @@
       return `<div class="integration-item" title="${h(item.message||String(state))}"><span class="live-dot ${ok?'':unknown?'unknown':'error'}"></span>${h(name)} <span class="muted">· ${h(item.message||String(state))}</span></div>`;
     }).join('');
   }
+  const profileFields={tier:'Tier',exposure:'Exposure',own_login:'Own login',dependencies:'Dependencies',config:'Config',upstream_repo:'Upstream repo'};
+  function renderAutoProfiles(list) {
+    const box=$('#auto-profiles');if(!box)return;box.hidden=!list.length;if(!list.length)return;
+    box.innerHTML=`<strong>Ripe set up ${h(list.length)} app profile${list.length===1?'':'s'}</strong> from what Docker already knows. <details><summary>Review</summary>${list.map(a=>`<p><a href="/apps/${encodeURIComponent(a.id)}#profile">${h(a.name)}</a><br>${Object.entries(a.reasons).map(([k,v])=>`${h(profileFields[k]||k)}: ${h(v)}`).join('<br>')}</p>`).join('')}<button id="review-auto" class="button secondary small" type="button">Looks good</button></details>`;
+    $('#review-auto').onclick=async()=>{try{await api('/api/auto-profiles/review',{method:'POST'});box.hidden=true;}catch(e){errorAt('#dashboard-error',e);}};
+  }
+  function renderStopped(data) {
+    const note=$('#stopped-note');if(!note)return;
+    const n=Number(data.stopped_hidden||0);note.hidden=!n;
+    if(n){note.innerHTML=`${h(n)} stopped container${n===1?'':'s'} hidden · <button class="link-button" id="show-stopped" type="button">Show</button>`;
+      $('#show-stopped').onclick=async()=>{try{await api('/api/settings',{method:'PATCH',body:JSON.stringify({include_stopped:true})});toast('Stopped containers are included from the next check.');await loadDashboard(true);}catch(e){errorAt('#dashboard-error',e);}};}
+  }
   async function loadDashboard(quiet=false) {
     try {
       const data=await api('/api/dashboard');dashboardData=data;zone=data.timezone||zone;demoContext(data.demo);
       text('#footer-timezone',`Ripe · ${zone}`);text('#app-count',(data.apps||[]).length);
-      const count=data.summary||{};['ripe','recommended_now','read_first','waiting'].forEach(key=>text(`#count-${key}`,count[key]??data.apps.filter(v=>v.status===key).length));
-      text('#last-check',data.last_poll?`Last checked ${date(data.last_poll,true)} · ${data.apps.length} applications`:'No completed check yet · Inventory will appear after your first scan');
+      const prog=data.analysis;const working=prog&&prog.total?` · Analysing ${prog.done} of ${prog.total} releases`:'';
+      text('#last-check',(data.last_poll?`Last checked ${date(data.last_poll,true)} · ${data.apps.length} applications`:'No completed check yet · Inventory will appear after your first scan')+working);
       $('#demo-banner').hidden=!data.demo;
       if(data.demo&&!$('#exit-demo'))$('#demo-banner').insertAdjacentHTML('beforeend','<button id="exit-demo" type="button">Leave demo</button>');
       if($('#exit-demo'))$('#exit-demo').onclick=async()=>{try{await api('/api/demo',{method:'DELETE'});await loadDashboard();toast('Demo closed. Your live inventory is active.');}catch(e){errorAt('#dashboard-error',e);}};
-      renderGroups();renderIntegrations(data.integration_status);clearError('#dashboard-error');
+      renderStopped(data);renderGroups();renderIntegrations(data.integration_status);renderAutoProfiles(data.auto_profiles||[]);clearError('#dashboard-error');
     } catch(e) {if(!quiet){$('#app-groups').innerHTML='';errorAt('#dashboard-error',e);}}
   }
+  const phaseNames={collecting:'Collecting sources',analysing:'Analysing releases',summarising:'Writing summaries'};
+  let refreshPoll=async()=>{};
+  function pollPercent(s) {
+    if(s.phase==='collecting'){const t=s.sources?.total||0;return t?Math.min(100,Math.round(100*s.sources.done/t)):null;}
+    if(s.phase==='analysing'){const t=s.releases?.total||0;return t?Math.min(100,Math.round(100*s.releases.done/t)):100;}
+    return 100;
+  }
+  function etaText(seconds) {
+    if(!Number.isFinite(seconds))return '';
+    return seconds<60?'less than a minute left':`about ${Math.round(seconds/60)} min left`;
+  }
+  function pollLine(s) {
+    const parts=[phaseNames[s.phase]||'Checking'];
+    const c=s.phase==='collecting'?s.sources:s.phase==='analysing'?s.releases:null;
+    if(c?.total)parts.push(`${c.done} of ${c.total}`);
+    if(s.current)parts.push(s.current);
+    const eta=s.phase==='analysing'?etaText(s.eta_seconds):'';
+    if(eta)parts.push(eta);
+    return parts.join(' · ');
+  }
+  function pollPanel(s) {
+    // Built from text nodes only, so nothing from the status payload is ever parsed as HTML.
+    const frag=document.createDocumentFragment();
+    const el=(tag,content,className)=>{const node=document.createElement(tag);if(content!==undefined)node.textContent=content;if(className)node.className=className;return node;};
+    const errors=s.errors||[];
+    const list=el('dl');
+    [['Phase',phaseNames[s.phase]||(s.last_error?'Stopped':'Finished')],['Sources',`${s.sources?.done??0} of ${s.sources?.total??0}`],['Releases',`${s.releases?.done??0} of ${s.releases?.total??0}`],['Skipped',`${s.releases?.skipped??0} (older than the analysis cap, or no notes)`],['Current',s.current||'—']].forEach(([term,value])=>{list.append(el('dt',term),el('dd',value));});
+    frag.append(list);
+    if(s.last_error)frag.append(el('h4','Check stopped'),el('p',s.last_error));
+    frag.append(el('h4','Errors so far'));
+    if(errors.length){const ul=el('ul');errors.forEach(e=>{const li=el('li');li.append(el('strong',String(e.source??'')),`: ${e.message??''}`);ul.append(li);});frag.append(ul);}
+    else frag.append(el('p','None.','muted'));
+    return frag;
+  }
+  function initProgress() {
+    const strip=$('#poll-strip');if(!strip)return;
+    const bar=$('#poll-bar'),fill=$('#poll-bar-fill'),line=$('#poll-line'),panel=$('#poll-panel'),toggle=$('#poll-strip-toggle'),logs=$('#poll-logs-link'),dismiss=$('#poll-dismiss');
+    let last=null,timer,hideTimer,wasRunning=false;
+    const dismissKey='ripe-poll-dismissed';
+    const dismissed=()=>{try{return sessionStorage.getItem(dismissKey);}catch{return null;}};
+    const setBar=pct=>{
+      bar.classList.toggle('indeterminate',pct===null);
+      if(pct===null){bar.removeAttribute('aria-valuenow');fill.style.width='';}
+      else{bar.setAttribute('aria-valuenow',String(pct));fill.style.width=pct+'%';}
+    };
+    const setButton=s=>{
+      const button=$('#poll-button');if(!button)return;
+      if(s.running){
+        const pct=pollPercent(s);
+        button.disabled=true;button.setAttribute('aria-disabled','true');button.setAttribute('aria-busy','true');
+        button.innerHTML=`<span class="spinner" aria-hidden="true"></span>Checking…${pct===null?'':' '+pct+'%'}`;
+      }else if(button.getAttribute('aria-busy')==='true'){
+        button.disabled=false;button.removeAttribute('aria-disabled');button.removeAttribute('aria-busy');
+        button.innerHTML='<span data-icon="refresh"></span>Check for updates';hydrateIcons(button);
+      }
+    };
+    const hide=()=>{clearTimeout(hideTimer);strip.hidden=true;strip.dataset.state='idle';strip.classList.remove('fading');panel.hidden=true;toggle.setAttribute('aria-expanded','false');};
+    const show=state=>{clearTimeout(hideTimer);strip.hidden=false;strip.dataset.state=state;strip.classList.remove('fading');logs.hidden=dismiss.hidden=state!=='failed';};
+    function render(s) {
+      last=s;setButton(s);
+      if(s.running){
+        show('running');setBar(pollPercent(s));line.textContent=pollLine(s);
+      }else if(s.last_error){
+        if(dismissed()===(s.finished_at||'x')){hide();}
+        else{show('failed');setBar(100);line.textContent=`Check stopped: ${s.last_error}`;}
+      }else if(wasRunning){
+        show('done');setBar(100);line.textContent='Update check finished';
+        hideTimer=setTimeout(()=>{strip.classList.add('fading');hideTimer=setTimeout(hide,600);},3000);
+      }else if(strip.dataset.state!=='done'){
+        hide();
+      }
+      if(!panel.hidden)panel.replaceChildren(pollPanel(s));
+      if(wasRunning&&!s.running)document.dispatchEvent(new CustomEvent('ripe:poll-finished',{detail:s}));
+      wasRunning=Boolean(s.running);
+    }
+    function schedule() {
+      clearTimeout(timer);
+      timer=setTimeout(()=>{if(document.hidden&&!last?.running)schedule();else void refresh();},last?.running?2000:30000);
+    }
+    async function refresh() {
+      try{render(await api('/api/poll/status'));}catch{}
+      schedule();
+    }
+    toggle.addEventListener('click',()=>{panel.hidden=!panel.hidden;toggle.setAttribute('aria-expanded',String(!panel.hidden));if(!panel.hidden&&last)panel.replaceChildren(pollPanel(last));});
+    dismiss.addEventListener('click',()=>{try{sessionStorage.setItem(dismissKey,last?.finished_at||'x');}catch{}hide();});
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refresh();});
+    refreshPoll=refresh;
+    void refresh();
+  }
   function initDashboard() {
+    document.addEventListener('ripe:poll-finished',()=>loadDashboard(true));
     $$('[data-filter]').forEach(button=>button.addEventListener('click',()=>{filter=button.dataset.filter;renderGroups();}));
     const openHint=e=>{const hint=e.target.closest?.('.mapping-hint');if(!hint||(e.type==='keydown'&&e.key!=='Enter')||(e.type==='auxclick'&&e.button!==1))return;e.preventDefault();e.stopPropagation();if(e.ctrlKey||e.metaKey||e.shiftKey||e.type==='auxclick')window.open(hint.dataset.href,'_blank','noopener');else location.href=hint.dataset.href;};
+    $('#app-groups').addEventListener('toggle',e=>{const key=e.target.dataset?.section;if(key)sectionOpen[key]=e.target.open;},true);
+    $('#app-groups').addEventListener('click',ignoreClick);
     $('#app-groups').addEventListener('click',openHint);$('#app-groups').addEventListener('auxclick',openHint);$('#app-groups').addEventListener('keydown',openHint);
     $('#app-search').addEventListener('input',e=>{appSearch=e.target.value.toLowerCase().trim();renderGroups();});
-    $('#poll-button').onclick=async()=>{const button=$('#poll-button');button.disabled=true;try{const result=await api('/api/poll',{method:'POST'});toast(result.message || (result.status==='demo'?'Demo mode uses sample data and does not scan your homelab.':result.status==='already running'?'An update check is already running.':'Update check started. This may take a little while.'));setTimeout(()=>loadDashboard(true),1500);}catch(e){errorAt('#dashboard-error',e);}finally{button.disabled=false;}};
+    $('#poll-button').onclick=async()=>{const button=$('#poll-button');if(button.getAttribute('aria-busy')==='true')return;button.disabled=true;try{const result=await api('/api/poll',{method:'POST'});toast(result.message || (result.status==='demo'?'Demo mode uses sample data and does not scan your homelab.':result.status==='already running'?'An update check is already running.':'Update check started. This may take a little while.'));await refreshPoll();}catch(e){errorAt('#dashboard-error',e);}finally{if(button.getAttribute('aria-busy')!=='true')button.disabled=false;}};
     $('#demo-button').onclick=async()=>{const button=$('#demo-button');button.disabled=true;try{await api('/api/demo',{method:'POST'});filter='all';await loadDashboard();toast('Exploring synthetic examples. No live actions or notifications.');}catch(e){errorAt('#dashboard-error',e);}finally{button.disabled=false;}};
     loadDashboard();setInterval(()=>{if(!document.hidden)loadDashboard(true);},30000);
   }
@@ -130,10 +294,10 @@
   function evidence(quote,label='Release notes') {return `<blockquote class="quote"><span class="quote-label">${h(label)}</span>“${plainMarkdown(quote)}”</blockquote>`;}
   function applicability(release,kind,index) {
     const result=(release.applicability||[]).find(item=>item.kind===kind&&item.index===index);
-    if(!result||!result.verified||!hasEvidence(result.evidence,release.notes)||!result.profile_evidence)return '<div class="applicability"><span class="status-chip waiting">'+icon('help')+'Treated as applies</span><p>Personal impact has not been verified by the local model. Review this item before updating.</p></div>';
+    if(!result||!result.verified||!hasEvidence(result.evidence,release.notes)||(result.status!=='applies'&&!result.profile_evidence))return '<div class="applicability"><span class="status-chip waiting">'+icon('help')+'Treated as applies</span><p>Personal impact has not been verified by the local model. Review this item before updating.</p></div>';
     const states={applies:['read_first','Applies to you'],might_apply:['waiting','Might apply'],does_not_apply:['ripe','Does not apply']};
     const [color,label]=states[result.status]||states.applies;
-    return `<div class="applicability ${h(result.status)}">${chip(color,label)}<p>${h(result.reason)}</p>${evidence(result.evidence,'Changelog evidence')}${evidence(result.profile_evidence,'Your profile')}</div>`;
+    return `<div class="applicability ${h(result.status)}">${chip(color,label)}<p>${h(result.reason)}</p>${result.profile_evidence?evidence(result.profile_evidence,'Your profile'):''}</div>`;
   }
   function finding(release,item,kind,index) {
     if(!hasEvidence(item.evidence,release.notes))return'';
@@ -141,6 +305,12 @@
     const [sym,label]=kinds[kind];
     const extra=kind==='security'?`<p>${item.severity?`<strong>Severity:</strong> ${h(item.severity)}. `:''}${item.requires?`<strong>Requires:</strong> ${h(item.requires)}`:''}</p>`:kind==='breaking'&&item.action_needed?`<p><strong>Action needed:</strong> ${h(item.action_needed)}</p>`:kind==='migration'&&Array.isArray(item.steps)?`<ol>${item.steps.map(s=>`<li>${h(s)}</li>`).join('')}</ol>`:'';
     return `<div class="finding"><div class="finding-title">${icon(sym)}${h(label)}</div><p>${h(item.description)}</p>${extra}<details><summary>Supporting evidence</summary>${evidence(item.evidence)}</details>${['security','breaking','migration'].includes(kind)?applicability(release,kind,index):''}</div>`;
+  }
+  const categoryLabels={breaking:'Breaking',migration:'Migration',security:'Security',deprecation:'Deprecated',feature:'Feature',fix:'Fix',performance:'Performance',under_the_hood:'Under the hood',docs:'Docs',skip:'Skipped'};
+  function labelledLines(c,notes) {
+    const items=(c.items||[]).filter(i=>i.category!=='skip'&&hasEvidence(i.evidence,notes));if(!items.length)return '';
+    const unlabelled=items.filter(i=>!i.category).length;
+    return `<details class="label-lines"><summary>Every line, labelled · ${items.length}${unlabelled?` (${unlabelled} unlabelled)`:''}</summary><ul>${items.map(i=>`<li><span class="cat-chip ${h(i.category||'none')}">${h(categoryLabels[i.category]||'Unlabelled')}</span><span>${h(i.text)}</span></li>`).join('')}</ul></details>`;
   }
   function releaseCard(release,history=false) {
     const c=release.classification||{};
@@ -152,24 +322,149 @@
     const addressed=(c.keyword_hits_addressed||[]).filter(a=>hasEvidence(a.quote||a.evidence,release.notes));
     const coverage=addressed.length?`<details><summary>Context checks · ${addressed.length} passages addressed</summary>${addressed.map(a=>`<div class="finding"><div class="finding-title">${h(a.term)} · ${a.matters?'Relevant':'Not a concern in context'}</div><p>${h(a.why)}</p>${evidence(a.quote||a.evidence)}</div>`).join('')}</details>`:'';
     const findings=['security','breaking','migration','big_features'].map(kind=>(c[kind]||[]).map((item,i)=>finding(release,item,kind,i)).join('')).join('');
-    return `<article class="release-card"><div class="release-heading"><h3>${h(release.version)}</h3>${release.prerelease?'<span class="tag-chip breaking">Pre-release</span>':''}${history?'<span class="tag-chip">History</span>':''}<time class="release-date">${h(date(release.published_at))}</time></div>${supportedTags.length?`<div class="tag-list">${tagChips(supportedTags,c.tag_evidence)}</div>`:''}${release.model_disagreement?`<div class="notice warning">${icon('scales')} Models disagree on tags or severity. Read the source notes before deciding.</div>`:''}${summary||(!findings?'<p class="muted release-summary">No evidence-backed classification available yet. The source notes are still available below.</p>':'')}${findings}${supportedTags.length?`<details class="tag-evidence"><summary>Classification evidence · ${supportedTags.length} tags</summary>${supportedTags.map(tag=>`<div class="finding-title">${h(tags[tag]?.[1]||tag)}</div>${evidence(c.tag_evidence[tag])}`).join('')}</details>`:''}${warnings}${coverage}${c.model?`<div class="model-meta"><span>${h(c.provider||'Local')} · ${h(c.model)}</span><span>Prompt ${h(c.prompt_version||'unknown')}</span>${c.confidence?`<span>${h(c.confidence)} confidence</span>`:''}</div>`:''}<div class="release-footer">${sourceLink(release.source_url)}${release.source_url?'':'<span>No source URL available</span>'}</div><details><summary>Read the original release notes</summary><pre class="raw-notes">${h(release.notes||'No release notes were available from this source.')}</pre></details></article>`;
+    const notable=Boolean(summary||findings||supportedTags.length);
+    const nothing=c.status==='ok'?'<p class="muted release-summary">Nothing notable found.</p>':'<p class="muted release-summary">No evidence-backed classification available yet. The source notes are still available below.</p>';
+    return `<article class="release-card"><div class="release-heading"><h3>${h(release.version)}</h3>${release.prerelease?'<span class="tag-chip breaking">Pre-release</span>':''}<time class="release-date">${h(date(release.published_at))}</time></div>${supportedTags.length?`<div class="tag-list">${tagChips(supportedTags,c.tag_evidence)}</div>`:''}${release.model_disagreement?`<div class="notice warning">${icon('scales')} Models disagree on tags or severity. Read the source notes before deciding.</div>`:''}${summary||(notable?'':nothing)}${findings}${labelledLines(c,release.notes)}${supportedTags.length?`<details class="tag-evidence"><summary>Classification evidence · ${supportedTags.length} tags</summary>${supportedTags.map(tag=>`<div class="finding-title">${h(tags[tag]?.[1]||tag)}</div>${evidence(c.tag_evidence[tag])}`).join('')}</details>`:''}${warnings}${coverage}${c.model?`<div class="model-meta"><span>${h(c.provider||'Local')} · ${h(c.model)}</span><span>Prompt ${h(c.prompt_version||'unknown')}</span>${c.confidence&&notable?`<span>${h(c.confidence)} confidence</span>`:''}</div>`:''}<div class="release-footer">${sourceLink(release.source_url)}${release.source_url?'':'<span>No source URL available</span>'}</div><details><summary>Read the original release notes</summary><pre class="raw-notes">${h(release.notes||'No release notes were available from this source.')}</pre></details></article>`;
+  }
+  const rollupGroups={action:['alert','What you need to do'],security:['shield','Security'],features:['sparkles','New features'],fixes:['bug','Fixes'],under_the_hood:['server','Under the hood']};
+  const rollupSources={image:'Container image config (registry API)',manifest:'Dependency manifest changes (GitHub compare)'};
+  function rollupItems(view,group) {
+    // Every bullet must cite something: a quote found in the release it names, or an image/manifest fact.
+    const notes=Object.fromEntries((view.pending||[]).map(r=>[r.version,r.notes]));
+    return ((view.rollup?.groups||{})[group]||[]).filter(item=>item.source==='release'?hasEvidence(item.evidence,notes[item.release]):Boolean(item.evidence&&rollupSources[item.source]));
+  }
+  function rollupItemFor(view,version) {
+    for(const group of Object.keys(rollupGroups)){const item=rollupItems(view,group).find(i=>i.source==='release'&&i.release===version);if(item)return item;}
+    return null;
+  }
+  function itemApplicability(view,item) {
+    // Rollup bullets cite the same line as a release's security/breaking/migration item; reuse that item's local verdict.
+    const release=(view.pending||[]).find(r=>r.version===item.release);if(!release)return null;
+    const c=release.classification||{};
+    for(const kind of ['security','breaking','migration']){
+      const index=(c[kind]||[]).findIndex(x=>normalized(x.evidence)===normalized(item.evidence));
+      if(index>=0)return (release.applicability||[]).find(a=>a.kind===kind&&a.index===index&&a.verified)||null;
+    }
+    return null;
+  }
+  const kindLabels={deprecation:'Deprecated',migration:'Migration',breaking:'Breaking'};
+  function rollupBullet(item,label,verdict) {
+    const states={applies:['applies','Applies to you'],might_apply:['might','Might apply'],does_not_apply:['no','Doesn’t apply to you']};
+    const [cls,text]=verdict?(states[verdict.status]||states.applies):[];
+    const badge=verdict?`<span class="applies-chip ${cls}" title="${h(verdict.reason||'')}">${h(text)}</span>`:'';
+    const kind=item.kind&&kindLabels[item.kind]?`<span class="kind-chip">${h(kindLabels[item.kind])}</span>`:'';
+    const why=verdict?.reason&&verdict.status!=='applies'?`<div class="applies-reason">${h(verdict.reason)}</div>`:'';
+    return `<li class="${verdict?.status==='does_not_apply'?'not-applicable':''}"><span>${h(item.text)}</span> ${kind}${badge}${item.source==='release'?`<span class="rollup-from">${h(item.release)}</span>`:''}<details class="cite"><summary aria-label="Show the source line">source</summary>${evidence(item.evidence,label)}</details>${why}</li>`;
+  }
+  function groupsHtml(view,groups,itemsOf,more,withVerdicts) {
+    return Object.entries(rollupGroups).map(([group,[sym,label]])=>{
+      const items=itemsOf(group);if(!items.length)return '';
+      const extra=more?.[group]?`<li class="more-line">+${h(more[group])} more</li>`:'';
+      return `<div class="rollup-group ${h(group)}"><h3>${icon(sym)}${h(label)}</h3><ul>${items.map(item=>rollupBullet(item,item.source==='release'?`Release ${item.release}`:rollupSources[item.source],withVerdicts&&['action','security'].includes(group)?itemApplicability(view,item):null)).join('')}${extra}</ul></div>`;
+    }).join('');
+  }
+  function rollupPanel(view) {
+    const rollup=view.rollup;if(!rollup)return '';
+    const sections=groupsHtml(view,rollup.groups||{},group=>rollupItems(view,group),rollup.more,true);
+    const unavailable=rollup.status==='unavailable'?`<div class="notice warning">${icon('alert')} Summary unavailable: ${h(rollup.error||'model unavailable')}. It will be retried at the next check.</div>`:'';
+    const body=sections||(rollup.status==='unavailable'?'':`<p class="rollup-empty">${h(rollup.headline||'Nothing notable found.')}</p>`);
+    const meta=rollup.model?`<div class="model-meta"><span>Labelled by ${h(rollup.provider||'local')} · ${h(rollup.model)}</span><span>Prompt ${h(rollup.prompt_version||'unknown')}</span></div>`:'';
+    return `<section class="rollup-card" id="rollup"><h2>${icon('sparkles')}Since your version (${h(rollup.installed||view.app.installed_version||'unknown')})</h2>${unavailable}${rollup.span_note?`<p class="muted span-note">${h(rollup.span_note)}</p>`:''}${body}${meta}</section>`;
+  }
+  function rollbackPanel(view) {
+    const back=view.rollback;if(!back||back.status!=='ok')return '';
+    const notes=Object.fromEntries((view.history||[]).map(r=>[r.version,r.notes]));
+    const sections=groupsHtml(view,back.groups||{},group=>((back.groups||{})[group]||[]).filter(item=>item.source==='release'&&hasEvidence(item.evidence,notes[item.release])),back.more,false);
+    if(!sections)return '';
+    return `<details class="rollup-card rollback-card" id="rollback"><summary><h2>${icon('alert')}If you need to roll back</h2></summary><p class="muted">What going back would lose, from the ${h(String((back.releases||[]).length))} most recent releases up to ${h(back.installed||'your version')}.</p>${sections}</details>`;
+  }
+  function releaseLine(release,view) {
+    const c=release.classification||{};
+    if(c.summary&&hasEvidence(c.summary_evidence,release.notes))return c.summary;
+    const item=rollupItemFor(view,release.version);if(item)return item.text;
+    const labelled=(c.tags||[]).filter(t=>hasEvidence(c.tag_evidence?.[t],release.notes)).map(t=>tags[t]?.[1]).filter(Boolean);
+    if(labelled.length)return labelled.join(', ');
+    return c.status==='ok'?'Nothing notable found':'Not classified yet';
+  }
+  function releaseRow(release,view,history=false) {
+    return `<details class="release-row${history?' history':''}"><summary><span class="release-row-version">${h(release.version)}</span>${release.prerelease?'<span class="tag-chip breaking">Pre-release</span>':''}<time class="release-date">${h(date(release.published_at))}</time><span class="release-row-line">${h(releaseLine(release,view))}</span></summary>${releaseCard(release,history)}</details>`;
+  }
+  function pendingList(view) {
+    const pending=view.pending||[];if(!pending.length)return '';
+    const quiet=new Set(view.no_notes||[]);
+    const rows=pending.filter(r=>!quiet.has(r.version)).map(r=>releaseRow(r,view)).join('');
+    const none=pending.filter(r=>quiet.has(r.version)).map(r=>r.version);
+    return `<div class="release-list">${rows}${none.length?`<p class="no-notes-line">${h(none.join(', '))}: no notes</p>`:''}</div>`;
+  }
+  function historyList(view) {
+    const past=(view.history||[]).slice().reverse();
+    if(!past.length)return '<div class="empty-section">Releases at or below your installed version appear here after a scan detects that you have updated.</div>';
+    const row=r=>releaseRow(r,view,true);
+    return `<div class="release-list">${past.slice(0,3).map(row).join('')}${past.length>3?`<details class="history-more"><summary>Show all (${past.length})</summary>${past.slice(3).map(row).join('')}</details>`:''}</div>`;
+  }
+  function ripeLabel(view) {
+    if(!view.next_ripe_at)return '';
+    const when=new Date(view.next_ripe_at),past=Number.isFinite(when.valueOf())&&when<=new Date();
+    return `<div class="field-help">${past?'Ripe since':'Next ripening'}: ${h(date(view.next_ripe_at,true))}</div>`;
+  }
+  function autoReasons(app) {
+    const ev=app.detected?.profile_evidence||{},origin=app.profile?.origin||{};
+    const rows=Object.entries(ev).filter(([k])=>origin[k]!=='user').map(([k,v])=>`<li><strong>${h(profileFields[k]||k)}</strong> · set by Ripe: ${h(v)}</li>`);
+    return rows.length?`<div class="notice info"><strong>Filled in automatically.</strong> Edit a field and it becomes yours; Ripe will not change it again.<ul>${rows.join('')}</ul></div>`:'';
+  }
+  function flattenConfig(value,prefix='',out=[]) {
+    for(const [key,item] of Object.entries(value||{})){
+      const path=prefix?`${prefix}.${key}`:key;
+      if(item&&typeof item==='object'&&!Array.isArray(item)&&Object.keys(item).length)flattenConfig(item,path,out);else out.push([path,item]);
+    }
+    return out;
+  }
+  function kvRow(key='',value='') {
+    const shown=typeof value==='string'?value:JSON.stringify(value);
+    return `<div class="kv-row"><input name="config_key" value="${h(key)}" placeholder="filesystem.roms_folder" aria-label="Config key" spellcheck="false"><input name="config_value" value="${h(shown)}" placeholder="value" aria-label="Value" spellcheck="false"><button class="icon-button" type="button" data-kv-remove aria-label="Remove this key">×</button></div>`;
+  }
+  function configRows(config) {return [...flattenConfig(config),['','']].map(([k,v])=>kvRow(k,v)).join('');}
+  function parseValue(text) {
+    const value=text.trim();
+    if(/^(?:true|false|null|-?\d+(?:\.\d+)?|\[.*\]|\{.*\})$/s.test(value)){try{return JSON.parse(value);}catch{}}
+    return text;
+  }
+  function readConfig(form) {
+    // Rebuild the nested object from dotted keys; a key used both as a value and as a parent is an error.
+    const config={};
+    for(const row of form.querySelectorAll('.kv-row')){
+      const key=row.querySelector('[name=config_key]').value.trim(),raw=row.querySelector('[name=config_value]').value;
+      if(!key)continue;
+      const parts=key.split('.').map(p=>p.trim());if(parts.some(p=>!p))throw new Error(`“${key}” is not a valid key.`);
+      let node=config;
+      parts.slice(0,-1).forEach(part=>{if(node[part]===undefined)node[part]={};if(typeof node[part]!=='object'||node[part]===null||Array.isArray(node[part]))throw new Error(`“${key}” conflicts with another key.`);node=node[part];});
+      const last=parts[parts.length-1];
+      if(typeof node[last]==='object'&&node[last]!==null&&!Array.isArray(node[last]))throw new Error(`“${key}” conflicts with another key.`);
+      node[last]=parseValue(raw);
+    }
+    return config;
   }
   function profileForm(app) {
     const profile=app.profile||{};
-    return `<aside class="detail-sidebar"><section class="profile-card" id="profile"><h2>Your setup</h2><p>Help the local model understand what matters to this application.</p><form id="profile-form"><div class="form-grid"><label>Priority tier<select name="tier">${Object.entries(tiers).map(([key,value])=>`<option value="${key}"${profile.tier===key?' selected':''}>${h(value.name)}</option>`).join('')}</select></label><label>Exposure<select name="exposure">${[['unknown','Not yet determined'],['lan','LAN only'],['internet','Internet-facing'],['vpn','VPN only']].map(([key,label])=>`<option value="${key}"${profile.exposure===key?' selected':''}>${h(label)}</option>`).join('')}</select></label><label>Has its own login?<select name="own_login"><option value="unknown"${profile.own_login==null?' selected':''}>Not yet determined</option><option value="true"${profile.own_login===true?' selected':''}>Yes</option><option value="false"${profile.own_login===false?' selected':''}>No</option></select></label><label>Dependencies<input name="dependencies" value="${h((profile.dependencies||[]).join(', '))}" placeholder="postgres, mariadb"><span class="field-help">Comma-separated app names or IDs.</span></label><label class="full-width">Relevant config keys (JSON)<textarea name="config" spellcheck="false" rows="7">${h(JSON.stringify(profile.config||{},null,2))}</textarea><span class="field-help">Only the keys needed to understand a change. Passwords, tokens, and keys are stripped before storage.</span></label><label class="full-width">Context for the local model<textarea name="notes" rows="3" placeholder="For example: No browser clients on other origins.">${h(profile.notes||'')}</textarea></label></div><button class="button primary" type="submit">${icon('check')}Save profile</button></form><div class="privacy-note">${icon('lock')}<div><strong>Local eyes only.</strong><p>Your profile goes only to your configured local Ollama. Gemini never receives it.</p></div></div><section class="mapping-section"><h3>Upstream repository</h3><form id="mapping-form"><label>GitHub owner/repository<input name="upstream_repo" value="${h(app.upstream_repo||'')}" placeholder="rommapp/romm" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"><span class="field-help">Override automatic mapping when a container points to the wrong release source.</span></label><button class="button secondary small" type="submit">Save mapping</button></form></section></section></aside>`;
+    return `<aside class="detail-sidebar"><section class="profile-card" id="profile"><h2>Your setup</h2><p>Help the local model understand what matters to this application.</p>${autoReasons(app)}<form id="profile-form"><div class="form-grid"><label>Priority tier<select name="tier">${Object.entries(tiers).map(([key,value])=>`<option value="${key}"${profile.tier===key?' selected':''}>${h(value.name)}</option>`).join('')}</select></label><label>Exposure<select name="exposure">${[['unknown','Not yet determined'],['internal','Internal only (no published ports)'],['lan','LAN only'],['internet','Internet-facing'],['vpn','VPN only']].map(([key,label])=>`<option value="${key}"${profile.exposure===key?' selected':''}>${h(label)}</option>`).join('')}</select></label><label>Has its own login?<select name="own_login"><option value="unknown"${profile.own_login==null?' selected':''}>Not yet determined</option><option value="true"${profile.own_login===true?' selected':''}>Yes</option><option value="false"${profile.own_login===false?' selected':''}>No</option></select></label><label>Dependencies<input name="dependencies" value="${h((profile.dependencies||[]).join(', '))}" placeholder="postgres, mariadb"><span class="field-help">Comma-separated app names or IDs.</span></label><fieldset class="full-width kv-editor"><legend>Relevant config keys</legend><div id="kv-rows">${configRows(profile.config||{})}</div><button class="button secondary small kv-add" type="button" data-kv-add>${icon('plus')}Add a key</button><span class="field-help">Only the keys needed to judge a change, such as <code>filesystem.roms_folder</code>. Dots nest keys. true, false and numbers are kept as values. Passwords, tokens and keys are stripped before storage.</span></fieldset><label class="full-width">Context for the local model<textarea name="notes" rows="3" placeholder="For example: No browser clients on other origins.">${h(profile.notes||'')}</textarea></label></div><button class="button primary" type="submit">${icon('check')}Save profile</button></form><div class="privacy-note">${icon('lock')}<div><strong>Local eyes only.</strong><p>Your profile goes only to your configured local Ollama. Gemini never receives it.</p></div></div><section class="mapping-section"><h3>Upstream repository</h3><form id="mapping-form"><label>GitHub owner/repository<input name="upstream_repo" value="${h(app.upstream_repo||'')}" placeholder="rommapp/romm" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"><span class="field-help">Override automatic mapping when a container points to the wrong release source.</span></label><button class="button secondary small" type="submit">Save mapping</button></form></section></section></aside>`;
   }
   function renderDetail(view) {
     detailData=view;const app=view.app;demoContext(app.source==='demo');
     document.title=`${app.name} · Ripe`;
     text('#breadcrumb-page',app.name);
-    $('#app-detail').innerHTML=`${app.source==='demo'?'<div class="demo-banner">'+icon('flask')+'Synthetic example · no live homelab data</div>':''}<div class="detail-heading">${avatar(app)}<div><h1>${h(app.name)}<span class="accent">.</span></h1><div class="app-source">${h(sources[app.source]||app.source)}${app.image?' · '+h(app.image):''}</div></div>${chip(view.status,statusLabel(view))}</div><div class="detail-overview">${versions(view)}<div class="detail-reason"><strong>${h(view.status_label||labels[view.status])}</strong>${h(view.reason||'Open the evidence below to understand this update.')}${view.next_ripe_at?`<div class="field-help">Next ripening: ${h(date(view.next_ripe_at,true))}</div>`:''}</div></div>${app.error?`<div class="notice warning">${h(app.error)}</div>`:''}${view.hard_signals?.length?`<div class="notice warning">${hardSignals(view.hard_signals)}</div>`:''}<nav class="detail-tabs" aria-label="Application sections"><a href="#pending">Pending releases <span class="count-pill">${(view.pending||[]).length}</span></a><a href="#profile">Your setup</a><a href="#history">History <span class="count-pill">${(view.history||[]).length}</span></a></nav><div class="detail-layout"><div class="detail-main"><section id="pending"><div class="subsection-title"><h2>What’s ahead</h2><p>Each release, its own evidence.</p></div>${view.pending?.length?view.pending.map(r=>releaseCard(r)).join(''):'<div class="empty-section">No pending releases in the current inventory. If a version or source is unknown, set the repository mapping and check again.</div>'}</section>${view.available_notes?.length?`<section class="history-section"><div class="subsection-title"><h2>Available notes — update span unknown</h2><p>The installed version cannot be ordered against these releases. These are not counted as pending.</p></div>${view.available_notes.map(r=>releaseCard(r)).join('')}</section>`:''}<section class="history-section" id="history"><div class="subsection-title"><h2>Update history</h2></div>${view.history?.length?view.history.map(r=>releaseCard(r,true)).join(''):'<div class="empty-section">Releases at or below your installed version appear here after a scan detects that you have updated.</div>'}</section></div>${profileForm(app)}</div>`;
+    $('#app-detail').innerHTML=`${app.source==='demo'?'<div class="demo-banner">'+icon('flask')+'Synthetic example · no live homelab data</div>':''}<div class="detail-heading">${avatar(app)}<div><h1>${h(app.name)}<span class="accent">.</span></h1><div class="app-source">${h(sources[app.source]||app.source)}${app.image?' · '+h(app.image):''}</div></div>${chip(view.status,statusLabel(view))}</div><div class="detail-overview">${versions(view)}<div class="detail-reason"><strong>${h(view.status_label||labels[view.status])}</strong>${h(view.reason||'Open the evidence below to understand this update.')}${ripeLabel(view)}</div></div>${app.error?`<div class="notice warning">${h(app.error)}</div>`:''}${view.hard_signals?.length?`<div class="notice warning">${hardSignals(view.hard_signals)}</div>`:''}${ignoreButtons(view,'ignore-actions detail-ignore')}${app.ignored?'<div class="notice info">This app is ignored: it is not checked or analysed and is hidden from the Overview.</div>':''}${app.ignored_version?`<div class="notice info">Version ${h(app.ignored_version)} is hidden on the Overview until a newer one appears.</div>`:''}${(view.sidecars||[]).length?`<section class="sidecars detail-sidecars"><h2>Supporting containers</h2><ul>${view.sidecars.map(c=>`<li><a href="/apps/${encodeURIComponent(c.app.id)}">${h(c.app.name)}</a> <span class="sidecar-version">${h(c.app.installed_version||'Unknown')}${c.latest_version&&c.latest_version!==c.app.installed_version?' → '+h(c.latest_version):''}</span>${chip(c.status,statusLabel(c))}</li>`).join('')}</ul></section>`:''}${app.parent_id?`<p class="muted">Supports <a href="/apps/${encodeURIComponent(app.parent_id)}">its parent app</a>${app.detected?.sidecar_reason?' · '+h(app.detected.sidecar_reason):''}.</p>`:''}<nav class="detail-tabs" aria-label="Application sections"><a href="#pending">Pending releases <span class="count-pill">${(view.pending||[]).length}</span></a><a href="#profile">Your setup</a><a href="#history">History <span class="count-pill">${(view.history||[]).length}</span></a></nav><div class="detail-layout"><div class="detail-main"><section id="pending"><div class="subsection-title"><h2>What’s ahead</h2><p>${view.pending?.length?'One summary for the whole span, then each release with its own evidence.':'Each release, its own evidence.'}</p></div>${rollupPanel(view)}${view.pending?.length?pendingList(view):'<div class="empty-section">No pending releases in the current inventory. If a version or source is unknown, set the repository mapping and check again.</div>'}</section>${rollbackPanel(view)}${view.available_notes?.length?`<section class="history-section"><div class="subsection-title"><h2>Available notes — update span unknown</h2><p>The installed version cannot be ordered against these releases. These are not counted as pending.</p></div>${view.available_notes.map(r=>releaseCard(r)).join('')}</section>`:''}<section class="history-section" id="history"><div class="subsection-title"><h2>Update history</h2><p>Releases you already have.</p></div>${historyList(view)}</section></div>${profileForm(app)}</div>`;
+    $('#app-detail').onclick=ignoreClick;
     $('#profile-form').onsubmit=async e=>{
       e.preventDefault();const form=e.currentTarget;const data=new FormData(form);let config;
-      try{config=JSON.parse(data.get('config'));if(!config||typeof config!=='object'||Array.isArray(config))throw new Error();}catch{toast('Relevant config keys must be a JSON object.');return;}
+      try{config=readConfig(form);}catch(error){toast(error.message);return;}
       const profile={tier:data.get('tier'),exposure:data.get('exposure'),own_login:data.get('own_login')==='unknown'?null:data.get('own_login')==='true',config,dependencies:String(data.get('dependencies')).split(',').map(x=>x.trim()).filter(Boolean),notes:data.get('notes')};
       const button=$('button[type=submit]',form);button.disabled=true;
       try{await api(`/api/apps/${encodeURIComponent(app.id)}/profile`,{method:'PATCH',body:JSON.stringify(profile)});toast('Profile saved. Relevant changes will be analyzed locally.');await loadDetail();}catch(error){errorAt('#detail-error',error);}finally{button.disabled=false;}
     };
+    $('#profile-form').addEventListener('click',e=>{
+      if(e.target.closest('[data-kv-add]')){$('#kv-rows').insertAdjacentHTML('beforeend',kvRow());$('#kv-rows .kv-row:last-child input').focus();}
+      const remove=e.target.closest('[data-kv-remove]');if(remove){const rows=$$('#kv-rows .kv-row');if(rows.length>1)remove.closest('.kv-row').remove();else rows[0].querySelectorAll('input').forEach(i=>i.value='');}
+    });
     $('#mapping-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;const button=$('button',form);button.disabled=true;try{await api(`/api/apps/${encodeURIComponent(app.id)}/mapping`,{method:'PATCH',body:JSON.stringify({upstream_repo:new FormData(form).get('upstream_repo').trim()||null})});toast('Repository mapping saved. Check for updates to fetch releases.');await loadDetail();}catch(error){errorAt('#detail-error',error);}finally{button.disabled=false;}};
   }
   async function loadDetail() {try{const id=decodeURIComponent(location.pathname.split('/').filter(Boolean).pop());renderDetail(await api(`/api/apps/${encodeURIComponent(id)}`));clearError('#detail-error');}catch(error){$('#app-detail').innerHTML='';errorAt('#detail-error',error);}}
@@ -248,9 +543,9 @@
     $('#browser-timezone').onclick=()=>{$('#settings-form').elements.timezone.value=Intl.DateTimeFormat().resolvedOptions().timeZone;};
     $('#settings-form').onsubmit=async e=>{
       e.preventDefault();const form=e.currentTarget;const data=new FormData(form);const button=$('button[type=submit]',form);button.disabled=true;clearError('#settings-error');
-      const fields=['quiet_start','quiet_end','timezone','digest_time','dashboard_url','ollama_url','local_model','gemini_model','classification_provider','notification_script','notification_channel'];const values={};fields.forEach(name=>values[name]=data.get(name));
-      ['patch_soak_days','poll_hours','digest_weekday'].forEach(name=>values[name]=Number(data.get(name)));
-      ['patch_exception','notifications_enabled','second_opinion'].forEach(name=>values[name]=form.elements.namedItem(name).checked);
+      const fields=['quiet_start','quiet_end','timezone','digest_time','dashboard_url','ollama_url','local_model','local_keep_alive','gemini_model','classification_provider','notification_script','notification_channel','npm_database_path','cloudflared_config_path'];const values={};fields.forEach(name=>values[name]=data.get(name));
+      ['patch_soak_days','poll_hours','analysis_minutes','digest_weekday','local_context'].forEach(name=>values[name]=Number(data.get(name)));
+      ['patch_exception','notifications_enabled','second_opinion','include_stopped'].forEach(name=>values[name]=form.elements.namedItem(name).checked);
       values.soak_days={infrastructure:Number(data.get('soak_infrastructure')),internet:Number(data.get('soak_internet')),general:Number(data.get('soak_general'))};
       values.notification_people=String(data.get('notification_people')).split(',').map(x=>x.trim()).filter(Boolean);
       try{const saved=await api('/api/settings',{method:'PATCH',body:JSON.stringify(values)});settings={...settings,...values,...saved};setForm(form,settings);zone=settings.timezone;text('#footer-timezone',`Ripe · ${zone}`);text('#settings-save-state','Saved. Your preferences are active.');toast('Settings saved.');}catch(error){errorAt('#settings-error',error);}finally{button.disabled=false;}
@@ -259,17 +554,20 @@
   }
 
   function stringify(value) {return typeof value==='string'?value:JSON.stringify(value,null,2);}
+  function logCallFailed(item) {return ['unavailable','error','invalid_json'].includes(item.outcome)||item.status==='error'||Boolean(item.error);}
+  function logEvidencePassed(item) {return item.evidence_passed??item.evidence_valid??item.evidence_checks_passed;}
   function logRow(item) {
-    const passed=item.evidence_passed??item.evidence_valid??item.evidence_checks_passed;
-    const evidenceStatus=passed===true?'Evidence checked':passed===false?'Evidence rejected':item.status==='error'?'Call failed':'View evidence results';
+    const passed=logEvidencePassed(item);
+    const failed=logCallFailed(item);
+    const evidenceStatus=failed?`Call failed${item.error?` (${item.error})`:''}`:passed===true?'Evidence checked':passed===false?'Evidence rejected':'View evidence results';
     const ms=item.duration_ms??(item.duration!=null?item.duration*1000:null);
     const input=item.input_size??item.input_chars??item.input_characters;
     const rows={...item};delete rows.model;
-    return `<details class="log-entry"><summary><span class="log-model">${h(item.model||item.provider||'Model call')}</span><span class="log-meta">${item.prompt_version?`<span>Prompt ${h(item.prompt_version)}</span>`:''}${ms!=null?`<span>${h((ms/1000).toFixed(1))}s</span>`:''}${input!=null?`<span>${h(input)} chars</span>`:''}<span>${h(item.retries??item.retry??item.attempt??0)} retries</span></span><span class="status-chip ${passed===false?'read_first':passed===true?'ripe':'unknown'}">${h(evidenceStatus)}</span><time class="log-time">${h(date(item.created_at||item.timestamp||item.at,true))}</time></summary><pre class="raw-notes">${h(stringify(rows))}</pre></details>`;
+    return `<details class="log-entry"><summary><span class="log-model">${h(item.model||item.provider||'Model call')}</span><span class="log-meta">${item.prompt_version?`<span>Prompt ${h(item.prompt_version)}</span>`:''}${ms!=null?`<span>${h((ms/1000).toFixed(1))}s</span>`:''}${input!=null?`<span>${h(input)} chars</span>`:''}<span>${h(item.retries??item.retry??item.attempt??0)} retries</span></span><span class="status-chip ${failed?'waiting':passed===false?'read_first':passed===true?'ripe':'unknown'}">${h(evidenceStatus)}</span><time class="log-time">${h(date(item.created_at||item.timestamp||item.at,true))}</time></summary><pre class="raw-notes">${h(stringify(rows))}</pre></details>`;
   }
   async function loadLogs() {
-    try{const [data,context]=await Promise.all([api('/api/logs'),api('/api/dashboard')]);demoContext(context.demo);const calls=data.llm||[];const errors=data.errors||[];let rate=Number(data.disagreement_rate||0);if(rate<=1)rate*=100;
-      $('#logs-content').innerHTML=`<div class="log-summary"><div class="log-stat"><strong>${calls.length}</strong><span>Recorded model calls</span><p>Prompt versions, timing, and output</p></div><div class="log-stat"><strong>${h(rate.toFixed(1))}%</strong><span>Model disagreement rate</span><p>Compared releases with differing conclusions</p></div><div class="log-stat"><strong>${errors.length}</strong><span>Data-source errors</span><p>Failed or unavailable source requests</p></div></div><section class="log-panel"><h2>Model calls</h2>${calls.length?calls.map(logRow).join(''):'<div class="empty-section">No model calls yet. Ripe logs classification and local profile analysis as releases are collected.</div>'}</section><section class="log-panel"><h2>Data sources</h2>${errors.length?errors.map(item=>`<article class="source-error"><div class="error-top">${icon('alert')}<strong>${h(item.source||item.category||'Source error')}</strong><time>${h(date(item.created_at||item.timestamp||item.at,true))}</time></div><p>${h(item.message||item.error||stringify(item))}</p></article>`).join(''):'<div class="empty-section">No data-source errors recorded.</div>'}</section><div class="privacy-note">${icon('lock')}<div><strong>A useful trail, without your secrets.</strong><p>Model output and diagnostic records are sanitized before storage. Profiles are used only for local analysis.</p></div></div>`;clearError('#logs-error');
+    try{const [data,context]=await Promise.all([api('/api/logs'),api('/api/dashboard')]);demoContext(context.demo);const calls=data.llm||[];const errors=data.errors||[];const failed=calls.filter(logCallFailed).length;const rejected=calls.filter(item=>!logCallFailed(item)&&logEvidencePassed(item)===false).length;let rate=Number(data.disagreement_rate||0);if(rate<=1)rate*=100;
+      $('#logs-content').innerHTML=`<div class="log-summary"><div class="log-stat"><strong>${calls.length}</strong><span>Recorded model calls</span><p>${failed} failed calls · ${rejected} evidence rejected</p></div><div class="log-stat"><strong>${h(rate.toFixed(1))}%</strong><span>Model disagreement rate</span><p>Compared releases with differing conclusions</p></div><div class="log-stat"><strong>${errors.length}</strong><span>Data-source errors</span><p>Failed or unavailable source requests</p></div></div><section class="log-panel"><h2>Model calls</h2>${calls.length?calls.map(logRow).join(''):'<div class="empty-section">No model calls yet. Ripe logs classification and local profile analysis as releases are collected.</div>'}</section><section class="log-panel"><h2>Data sources</h2>${errors.length?errors.map(item=>`<article class="source-error"><div class="error-top">${icon('alert')}<strong>${h(item.source||item.category||'Source error')}</strong><time>${h(date(item.created_at||item.timestamp||item.at,true))}</time></div><p>${h(item.message||item.error||stringify(item))}</p>${item.first_seen?`<p class="error-meta">Failing since ${h(date(item.first_seen,true))} · ${h(String(item.attempts||1))} attempt${item.attempts>1?'s':''} · last ${h(ageOf(item.last_seen))} ago</p>`:''}</article>`).join(''):'<div class="empty-section">No data-source errors recorded.</div>'}</section><div class="privacy-note">${icon('lock')}<div><strong>A useful trail, without your secrets.</strong><p>Model output and diagnostic records are sanitized before storage. Profiles are used only for local analysis.</p></div></div>`;clearError('#logs-error');
     }catch(error){errorAt('#logs-error',error);}
   }
   function initTheme() {
@@ -278,12 +576,12 @@
     const setTheme=value=>{document.documentElement.dataset.theme=value;$('#theme-toggle').innerHTML=icon(value==='dark'?'sun':'moon');$('#theme-toggle').setAttribute('aria-label',`Switch to ${value==='dark'?'light':'dark'} theme`);};
     setTheme(theme);$('#theme-toggle').onclick=()=>{const next=document.documentElement.dataset.theme==='dark'?'light':'dark';setTheme(next);try{localStorage.setItem('ripe-theme',next);}catch{}};
   }
-  hydrateIcons();initTheme();
+  hydrateIcons();initTheme();initProgress();
   const active=page==='app'?'dashboard':page;
   const link=$(`[data-nav="${active}"]`);if(link){link.classList.add('active');link.setAttribute('aria-current','page');}
   text('#breadcrumb-page',{dashboard:'Overview',settings:'Settings',logs:'Activity & logs',app:'Application'}[page]||'Overview');
   if(page==='dashboard')initDashboard();
   if(page==='app')loadDetail();
   if(page==='settings')initSettings();
-  if(page==='logs'){loadLogs();$('#refresh-logs').onclick=loadLogs;}
+  if(page==='logs'){document.addEventListener('ripe:poll-finished',loadLogs);void loadLogs();$('#refresh-logs').onclick=loadLogs;}
 })();

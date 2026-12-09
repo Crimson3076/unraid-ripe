@@ -1,8 +1,13 @@
-"""Versioned, cached-by-caller classification and local applicability pipeline."""
+"""Release labelling and local applicability.
+
+Notes are split into numbered items in code (notes.py). A model only assigns each item id a category and a
+short restatement, so every claim it makes points at a real line of the notes. Everything shown later
+(tags, security/breaking/migration lists, the "Since your version" rollup and the rollback view) is built
+from those labels without further model calls.
+"""
 from __future__ import annotations
 import hashlib
 import json
-import re
 import time
 from collections.abc import Callable
 from importlib.resources import files
@@ -11,23 +16,26 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 from ripe.models import AppRecord, Release, Settings
-from .evidence import (Applicability, Classification, conservative_applicability,
-                       keyword_warnings, verify_applicability, verify_classification)
-from .privacy import (local_model_url, profile_text, public_payload, redact_text,
-                      sanitize_profile, sanitize_value)
+from .evidence import (PRIORITY, RISK, TAG_FOR, AppliesBatch, LabelBatch, conservative_applicability,
+                       keyword_warnings, verify_applicability, verify_labels)
+from .notes import Item, batches, segment
+from .privacy import local_model_url, profile_text, redact_text, sanitize_profile, sanitize_value
 
-PROMPT_VERSION = 'classification-v1'
-APPLICABILITY_PROMPT_VERSION = 'applicability-v1'
-CHUNK_SIZE = 12_000
+PROMPT_VERSION = 'label-v1'
+APPLICABILITY_PROMPT_VERSION = 'applicability-v2'
+PROMPTS = (PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION)
 MAX_NOTES = 500_000
-LOCAL_NUM_PREDICT = 8192
+APPLICABILITY_BATCH = 40
 CTX_MARGIN = 1024
-CTX_BUCKETS = (8192, 16384, 32768)
-MIN_NUM_CTX = CTX_BUCKETS[0]
-MAX_NUM_CTX = CTX_BUCKETS[-1]
+MAX_NUM_CTX = 32768
 LogCall = Callable[[dict[str, Any]], None]
 
+
 class LLMUnavailable(RuntimeError):
+    pass
+
+
+class InvalidOutput(LLMUnavailable):
     pass
 
 
@@ -37,13 +45,13 @@ def _prompt(name: str) -> str:
 
 def prompt_digest(name: str = APPLICABILITY_PROMPT_VERSION) -> str:
     """Content digest so editing a prompt invalidates cached model output."""
-    if name not in {PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION}:
+    if name not in PROMPTS:
         raise ValueError('Unknown prompt version')
     return hashlib.sha256(_prompt(name).encode()).hexdigest()
 
 
 def classification_key(release: Release, app: AppRecord, settings: Settings) -> str:
-    """Only public classification inputs; never invalidate this on a profile edit."""
+    """Only public labelling inputs; never invalidated by a profile edit."""
     values = [app.upstream_repo or app.name, release.version, release.notes, PROMPT_VERSION,
               _prompt(PROMPT_VERSION), settings.ollama_url,
               settings.classification_provider, settings.local_model, settings.gemini_model,
@@ -51,56 +59,41 @@ def classification_key(release: Release, app: AppRecord, settings: Settings) -> 
     return hashlib.sha256('\0'.join(values).encode()).hexdigest()
 
 
-def chunks(text: str) -> list[str]:
-    if len(text) <= CHUNK_SIZE:
-        return [text]
-    output = []
-    while text:
-        if len(text) <= CHUNK_SIZE:
-            output.append(text)
-            break
-        split = text.rfind('\n', CHUNK_SIZE // 2, CHUNK_SIZE)
-        if split < 0:
-            split = text.rfind(' ', CHUNK_SIZE // 2, CHUNK_SIZE)
-        if split < 0:
-            split = CHUNK_SIZE
-        output.append(text[:split])
-        text = text[split:].lstrip()
-    return output
-
-
 def _audit(log_call: LogCall, **entry: Any) -> None:
     # Log prompt identity and sizes, never raw inputs or headers/keys.
-    safe = sanitize_value(entry, private=True)
-    log_call(safe)
+    log_call(sanitize_value(entry, private=True))
 
 
 def _estimate_tokens(text: str) -> int:
-    # ASCII ~3 chars/token (JSON and code are dense); other scripts ~1 token/char.
+    # ASCII is about 3 chars/token (JSON is dense); other scripts are closer to 1 token/char.
     ascii_chars = len(text.encode('ascii', 'ignore'))
     return ascii_chars // 3 + (len(text) - ascii_chars)
 
 
-def local_num_ctx(prompt: str, user: str) -> int:
-    """Context window for one local request: prompt + output + margin, bucketed.
-
-    Few distinct sizes keep Ollama from reloading the model for every request.
-    """
-    needed = _estimate_tokens(prompt) + _estimate_tokens(user) + 1 + LOCAL_NUM_PREDICT + CTX_MARGIN
-    return next((size for size in CTX_BUCKETS if needed <= size), MAX_NUM_CTX)
+def local_num_ctx(prompt: str, user: str, settings: Settings) -> int:
+    """The configured context, doubled only when this request would not fit (prompt + input + output + margin).
+    Doubling keeps the number of distinct sizes small, so Ollama rarely reloads the model."""
+    needed = _estimate_tokens(prompt) + _estimate_tokens(user) + settings.local_max_output + CTX_MARGIN
+    size = settings.local_context
+    while size < needed and size < MAX_NUM_CTX:
+        size *= 2
+    return size
 
 
 async def _call_model(provider: str, model: str, prompt: str, payload: dict,
-                      settings: Settings, key: str | None) -> str:
+                      settings: Settings, key: str | None, schema: dict | None = None) -> str:
     user = json.dumps(payload, ensure_ascii=False)
     if provider == 'local':
         url = local_model_url(settings.ollama_url)
-        async with httpx.AsyncClient(timeout=180, trust_env=False, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=300, trust_env=False, follow_redirects=False) as client:
             response = await client.post(url + '/api/chat', json={
-                'model': model, 'stream': False, 'think': False, 'format': 'json',
+                'model': model, 'stream': False, 'think': False,
+                # A JSON schema constrains decoding, so a small model cannot drift out of shape.
+                'format': schema or 'json',
+                'keep_alive': settings.local_keep_alive,
                 'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user}],
-                'options': {'temperature': 0, 'num_ctx': local_num_ctx(prompt, user),
-                            'num_predict': LOCAL_NUM_PREDICT},
+                'options': {'temperature': 0, 'num_ctx': local_num_ctx(prompt, user, settings),
+                            'num_predict': settings.local_max_output},
             })
         if response.status_code != 200:
             raise LLMUnavailable(f'Local model HTTP {response.status_code}')
@@ -111,10 +104,10 @@ async def _call_model(provider: str, model: str, prompt: str, payload: dict,
     elif provider == 'gemini':
         if not key:
             raise LLMUnavailable('Gemini key is not configured')
+        import re
         if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', model):
             raise LLMUnavailable('Gemini model name invalid')
-        # key is in a header, never URL/query or logging; this request contains
-        # ONLY public_payload() fields (or that schema plus a retry instruction).
+        # key is in a header, never URL/query or logging; the payload holds public release text only.
         async with httpx.AsyncClient(timeout=90, trust_env=True, follow_redirects=False) as client:
             response = await client.post(
                 f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
@@ -139,20 +132,20 @@ async def _call_model(provider: str, model: str, prompt: str, payload: dict,
 
 async def _structured(provider: str, model: str, prompt_name: str, payload: dict,
                       schema: type, settings: Settings, key: str | None,
-                      log_call: LogCall, release: Release, chunk_index: int,
+                      log_call: LogCall, release_id: str, chunk_index: int,
                       verifier: Callable) -> tuple[Any, list[str]]:
     prompt = _prompt(prompt_name)
+    json_schema = schema.model_json_schema()
     for attempt in range(2):
         started = time.monotonic()
         output = ''
         entry = {'model': model, 'provider': provider, 'prompt_version': prompt_name,
-                 'release_id': release.id, 'input_size': len(prompt) + len(json.dumps(payload)),
+                 'release_id': release_id, 'input_size': len(prompt) + len(json.dumps(payload)),
                  'retry': attempt, 'chunk_index': chunk_index}
         try:
-            output = await _call_model(provider, model, prompt, payload, settings, key)
+            output = await _call_model(provider, model, prompt, payload, settings, key, json_schema)
             parsed = schema.model_validate_json(output)
-            # Secret material is removed before it can be stored, even if a model
-            # independently emits a token-looking string that was not in its input.
+            # Secret material is removed before it can be stored, even if a model emits a token-looking string.
             parsed = schema.model_validate(sanitize_value(parsed.model_dump()))
             result, dropped = verifier(parsed)
         except (ValidationError, json.JSONDecodeError) as exc:
@@ -162,7 +155,7 @@ async def _structured(provider: str, model: str, prompt_name: str, payload: dict
             if attempt == 0:
                 prompt += '\nYour previous response failed strict JSON/schema validation. Return ONLY the complete requested JSON shape, with no extra fields.'
                 continue
-            raise LLMUnavailable('Model returned invalid structured JSON twice') from None
+            raise InvalidOutput('Model returned invalid structured JSON twice') from None
         except (httpx.HTTPError, LLMUnavailable, ValueError) as exc:
             _audit(log_call, **entry, output='',
                    duration_ms=round((time.monotonic() - started) * 1000),
@@ -175,126 +168,224 @@ async def _structured(provider: str, model: str, prompt_name: str, payload: dict
     raise LLMUnavailable('Structured output unavailable')
 
 
-def _merge_classifications(parts: list[dict], notes: str) -> dict:
-    result = {'status': 'ok', 'summary': '', 'summary_evidence': '', 'tags': [],
-              'tag_evidence': {}, 'security': [], 'breaking': [], 'migration': [],
-              'big_features': [], 'keyword_hits_addressed': [], 'confidence': 'high'}
-    confidence = {'low': 0, 'medium': 1, 'high': 2}
-    for part in parts:
-        if not result['summary'] and part.get('summary'):
-            result['summary'], result['summary_evidence'] = part['summary'], part['summary_evidence']
-        for kind in ('security', 'breaking', 'migration', 'big_features', 'keyword_hits_addressed'):
-            existing = {json.dumps(item, sort_keys=True) for item in result[kind]}
-            for item in part.get(kind, []):
-                serialised = json.dumps(item, sort_keys=True)
-                if serialised not in existing:
-                    result[kind].append(item)
-                    existing.add(serialised)
-        for tag in part.get('tags', []):
-            if tag not in result['tags']:
-                result['tags'].append(tag)
-                result['tag_evidence'][tag] = part['tag_evidence'][tag]
-        if confidence.get(part.get('confidence'), 0) < confidence[result['confidence']]:
-            result['confidence'] = part.get('confidence', 'low')
-    result['keyword_warnings'] = keyword_warnings(notes, result['keyword_hits_addressed'])
+# ---------------------------------------------------------------------------------------------------------
+# Labelling
+
+def _rule_label(item: Item) -> dict:
+    return {'id': item.id, 'category': item.auto, 'text': '' if item.auto == 'skip' else item.text,
+            'severity': 'none', 'notable': False}
+
+
+async def _label_with(provider: str, items: list[Item], app: AppRecord, release: Release, settings: Settings,
+                      gemini_key: str | None, log_call: LogCall) -> tuple[str, dict[int, dict], int]:
+    """Labels for every model-labelled item. A batch whose JSON stays invalid leaves its items unlabelled;
+    a connection failure raises."""
+    model = settings.local_model if provider == 'local' else settings.gemini_model
+    name = redact_text((app.upstream_repo or app.name).rsplit('/', 1)[-1], private=True)
+    labels: dict[int, dict] = {}
+    failed = 0
+    groups = batches([i for i in items if i.auto is None])
+    for index, group in enumerate(groups):
+        # Only public release text, the public app name and version: the same allowlist for both providers.
+        payload = {'app': name, 'version': redact_text(release.version, private=True),
+                   'items': [{'id': i.id, 'section': redact_text(i.section, private=True),
+                              'text': redact_text(i.text, private=True)} for i in group]}
+        try:
+            part, _ = await _structured(provider, model, PROMPT_VERSION, payload, LabelBatch, settings, gemini_key,
+                                        log_call, release.id, index,
+                                        lambda parsed, ids={i.id for i in group}: verify_labels(parsed, ids))
+            labels.update(part)
+        except InvalidOutput:
+            failed += 1
+            if failed == len(groups):
+                raise
+    return model, labels, failed
+
+
+def _merge_labels(first: dict[int, dict], second: dict[int, dict]) -> tuple[dict[int, dict], bool]:
+    """Union of two providers: the riskier category wins per item. Disagreement means they differ on a risk."""
+    merged = dict(first)
+    disagreement = False
+    for item_id, label in second.items():
+        mine = merged.get(item_id)
+        if mine is None:
+            merged[item_id] = label
+            continue
+        if mine['category'] != label['category'] and (mine['category'] in RISK or label['category'] in RISK):
+            disagreement = True
+        if PRIORITY[label['category']] > PRIORITY[mine['category']]:
+            merged[item_id] = label
+    return merged, disagreement
+
+
+def build_classification(items: list[Item], labels: dict[int, dict]) -> dict:
+    """The stored classification: per-item labels plus the lists ripeness, notifications and the UI read."""
+    rows = []
+    for item in items:
+        label = labels.get(item.id) if item.auto is None else _rule_label(item)
+        category = (label or {}).get('category')
+        if item.advisory:
+            # An advisory ID is a security item whatever the model said.
+            category = 'security'
+        text = ' '.join(str((label or {}).get('text') or '').split())[:200] or item.text
+        row = {'id': item.id, 'category': category, 'text': text, 'evidence': item.text, 'section': item.section,
+               'severity': (label or {}).get('severity', 'none'), 'notable': bool((label or {}).get('notable')),
+               'source': 'rule' if item.auto else 'model', 'risky': item.risky}
+        if item.advisory:
+            row['advisory'] = item.advisory
+        rows.append(row)
+    labelled = [r for r in rows if r['category'] is not None]
+    pick = lambda *cats: [r for r in labelled if r['category'] in cats]
+    security = [{'description': r['text'], 'severity': r['severity'] if r['severity'] in ('low', 'medium', 'high', 'critical') else None,
+                 'requires': '', 'evidence': r['evidence']} for r in pick('security')]
+    for item in security:
+        if item['severity'] is None:
+            item.pop('severity')
+    result = {
+        'status': 'ok', 'items': rows,
+        'security': security,
+        'breaking': [{'description': r['text'], 'action_needed': '', 'evidence': r['evidence']} for r in pick('breaking')],
+        'migration': [{'description': r['text'], 'steps': [], 'evidence': r['evidence']} for r in pick('migration')],
+        'big_features': [{'description': r['text'], 'evidence': r['evidence']} for r in labelled if r['category'] == 'feature' and r['notable']],
+        'keyword_hits_addressed': [], 'keyword_warnings': keyword_warnings(rows),
+    }
+    tags: dict[str, str] = {}
+    for row in labelled:
+        tag = TAG_FOR.get(row['category']) or ('big_feature' if row['category'] == 'feature' and row['notable'] else None)
+        if tag and tag not in tags:
+            tags[tag] = row['evidence']
+    meaningful = [r for r in labelled if r['category'] != 'skip']
+    if meaningful and all(r['category'] == 'docs' for r in meaningful):
+        tags['docs_only'] = meaningful[0]['evidence']
+    result['tags'], result['tag_evidence'] = list(tags), tags
+    order = ('breaking', 'migration', 'security', 'deprecation', 'feature', 'fix', 'performance')
+    top = sorted((r for r in labelled if r['category'] in order),
+                 key=lambda r: (order.index(r['category']), not r['notable'], r['id']))
+    result['summary'] = top[0]['text'] if top else ''
+    result['summary_evidence'] = top[0]['evidence'] if top else ''
+    unlabelled = len(rows) - len(labelled)
+    result['unlabelled'] = unlabelled
+    result['confidence'] = 'high' if not unlabelled else ('medium' if unlabelled * 4 < len(rows) else 'low')
     return result
 
 
-def _provenance(result: dict, provider: str, model: str) -> dict:
-    return {'provider': provider, 'model': model, 'tags': result.get('tags', []),
-            'severities': sorted(item['severity'] for item in result.get('security', []))}
-
-
-def _unknown(notes: str, reason: str) -> dict:
-    return {'status': 'unknown', 'summary': '', 'summary_evidence': '', 'tags': [],
+def _unknown(reason: str, items: list[Item] | None = None) -> dict:
+    """No model answer. Rule-labelled lines (dependency bumps, advisories) are kept for the rollup."""
+    rows = build_classification(items or [], {})['items'] if items else []
+    return {'status': 'unknown', 'items': rows, 'summary': '', 'summary_evidence': '', 'tags': [],
             'tag_evidence': {}, 'security': [], 'breaking': [], 'migration': [], 'big_features': [],
-            'keyword_hits_addressed': [], 'keyword_warnings': keyword_warnings(notes, []),
-            'confidence': 'low', 'error': reason, 'prompt_version': PROMPT_VERSION, 'provenance': []}
+            'keyword_hits_addressed': [], 'keyword_warnings': [], 'confidence': 'low', 'error': reason,
+            'prompt_version': PROMPT_VERSION, 'provenance': []}
 
 
 async def classify_release(release: Release, app: AppRecord, settings: Settings, *,
                            gemini_key: str | None = None, log_call: LogCall = lambda _: None) -> Release:
-    """Classify notes; caller persists each key once for reuse across app views."""
+    """Label one release. The caller persists the result per key so other apps reuse it."""
     cache_key = classification_key(release, app, settings)
     if (release.classification is not None and release.classification.get('status') == 'ok'
             and release.classification_key == cache_key):
         return release
     if not release.notes.strip() or len(release.notes) > MAX_NOTES:
         reason = 'Release notes unavailable' if not release.notes.strip() else 'Release notes exceed safe processing limit'
-        return release.model_copy(update={'classification': _unknown(release.notes, reason), 'classification_key': cache_key})
-    # HA-provided notes can be authored locally. A URL attribute from HA is not
-    # provenance: only records created by our public upstream fetchers qualify.
+        return release.model_copy(update={'classification': _unknown(reason), 'classification_key': cache_key})
+    items = segment(release.notes)
+    # HA-provided notes can be authored locally. Only records from our public upstream fetchers may reach Gemini.
     public_notes = release.id.startswith(('github:', 'unraid:'))
     primary = settings.classification_provider if public_notes else 'local'
     requested = [primary]
     if settings.second_opinion and public_notes:
         requested.append('gemini' if primary == 'local' else 'local')
-    results: list[tuple[str, str, dict]] = []
-    provider_failures: list[str] = []
+    failures: list[str] = []
     if not public_notes and (settings.classification_provider == 'gemini' or settings.second_opinion):
-        provider_failures.append('gemini: local-source notes are restricted to the local model')
-
-    async def run_provider(provider: str) -> tuple[str, dict]:
-        model = settings.local_model if provider == 'local' else settings.gemini_model
-        parts = []
-        for index, chunk in enumerate(chunks(release.notes)):
-            # This allowlist is used for BOTH providers so public classification
-            # can never accidentally consume a private AppRecord/profile.
-            payload = public_payload((app.upstream_repo or app.name).rsplit('/', 1)[-1], release.version, chunk)
-            part, _ = await _structured(provider, model, PROMPT_VERSION, payload,
-                                        Classification, settings, gemini_key, log_call, release, index,
-                                        lambda parsed: verify_classification(parsed, chunk))
-            parts.append(part)
-        return model, _merge_classifications(parts, release.notes)
-
+        failures.append('gemini: local-source notes are restricted to the local model')
+    if 'gemini' in requested and not gemini_key:
+        requested = [p for p in requested if p != 'gemini'] or ['local']
+    if not any(i.auto is None for i in items):
+        # Nothing needs judgement (empty, all dependency bumps, all CI noise): no model call at all.
+        result = build_classification(items, {})
+        result.update(provider='rules', model='none', prompt_version=PROMPT_VERSION, provenance=[], provider_errors=[])
+        return release.model_copy(update={'classification': result, 'classification_key': cache_key,
+                                          'model_disagreement': False})
+    answers: list[tuple[str, str, dict[int, dict], int]] = []
     for provider in requested:
-        if any(existing[0] == provider for existing in results):
+        if any(a[0] == provider for a in answers):
             continue
         try:
-            model, result = await run_provider(provider)
-            results.append((provider, model, result))
+            answers.append((provider, *await _label_with(provider, items, app, release, settings, gemini_key, log_call)))
         except LLMUnavailable as exc:
-            provider_failures.append(f'{provider}: {redact_text(str(exc), secrets=(gemini_key or "",))}')
-            # On Gemini rate limits/errors, fall back to local, independently of
-            # whether the user asked for a second opinion.
-            if provider == 'gemini' and not any(existing[0] == 'local' for existing in results):
+            failures.append(f'{provider}: {redact_text(str(exc), secrets=(gemini_key or "",))}')
+            # Gemini errors or rate limits fall back to local, whether or not a second opinion was requested.
+            if provider == 'gemini' and not any(a[0] == 'local' for a in answers):
                 try:
-                    model, result = await run_provider('local')
-                    results.append(('local', model, result))
+                    answers.append(('local', *await _label_with('local', items, app, release, settings, None, log_call)))
                 except LLMUnavailable as local_exc:
-                    provider_failures.append('local: ' + redact_text(str(local_exc)))
-    if not results:
-        unknown = _unknown(release.notes, '; '.join(provider_failures) or 'Model unavailable')
-        return release.model_copy(update={'classification': unknown, 'classification_key': cache_key,
-                                          'model_disagreement': False})
-    provider, model, result = results[0]
-    provenance = [_provenance(item, p, m) for p, m, item in results]
-    disagreement = len({(tuple(sorted(p['tags'])), tuple(p['severities'])) for p in provenance}) > 1
-    # Preserve supported risk items from either model on disagreement. Otherwise a
-    # second model's security finding could be flagged but never shown/analyzed.
-    if disagreement:
-        result = _merge_classifications([item for _, _, item in results], release.notes)
-    result.update(provider=provider, model=model, prompt_version=PROMPT_VERSION,
-                  provenance=provenance, provider_errors=provider_failures,
-                  chunk_count=len(chunks(release.notes)))
+                    failures.append('local: ' + redact_text(str(local_exc)))
+    if not answers:
+        return release.model_copy(update={'classification': _unknown('; '.join(failures) or 'Model unavailable', items),
+                                          'classification_key': cache_key, 'model_disagreement': False})
+    labels, disagreement = answers[0][2], False
+    for other in answers[1:]:
+        labels, differs = _merge_labels(labels, other[2])
+        disagreement = disagreement or differs
+    result = build_classification(items, labels)
+    provenance = [{'provider': p, 'model': m, 'tags': build_classification(items, l)['tags']} for p, m, l, _ in answers]
+    failed = sum(a[3] for a in answers)
+    if failed:
+        failures.append(f'{failed} batch(es) returned invalid output; those lines are unlabelled')
+    result.update(provider=answers[0][0], model=answers[0][1], prompt_version=PROMPT_VERSION,
+                  provenance=provenance, provider_errors=failures, item_count=len(items))
     return release.model_copy(update={'classification': result, 'classification_key': cache_key,
                                       'model_disagreement': disagreement})
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Applicability: one local call per app, over every risk item in its pending releases
+
+def applicability_refs(releases: list[Release]) -> list[tuple[str, str, int, dict, str]]:
+    refs = []
+    for release in releases:
+        classification = release.classification or {}
+        if classification.get('status') == 'unknown':
+            continue
+        for kind in RISK:
+            for index, item in enumerate(classification.get(kind, [])):
+                refs.append((release.id, kind, index, item, release.version))
+    return refs
+
+
+async def analyze_app_applicability(app: AppRecord, releases: list[Release], settings: Settings, *,
+                                    log_call: LogCall = lambda _: None) -> dict[str, list[dict]]:
+    """release id -> applicability list. Anything unanswered or unverifiable stays "applies" (unverified)."""
+    output = {r.id: conservative_applicability(r.classification) for r in releases}
+    refs = applicability_refs(releases)
+    if not refs:
+        return output
+    text = profile_text(sanitize_profile(app.profile))
+    decided: dict[tuple[str, str, int], dict] = {}
+    for start in range(0, len(refs), APPLICABILITY_BATCH):
+        group = refs[start:start + APPLICABILITY_BATCH]
+        ids = {n: (rid, kind, index, item.get('evidence', '')) for n, (rid, kind, index, item, _) in enumerate(group, start + 1)}
+        payload = {'app': redact_text(app.name, private=True), 'profile_json': text,
+                   'items': [{'id': n, 'kind': kind, 'version': redact_text(version, private=True),
+                              'change': redact_text(str(item.get('description') or item.get('evidence') or ''), private=True)}
+                             for n, (_, kind, _, item, version) in enumerate(group, start + 1)]}
+        try:
+            part, _ = await _structured('local', settings.local_model, APPLICABILITY_PROMPT_VERSION, payload,
+                                        AppliesBatch, settings, None, log_call, 'app:' + app.id, start // APPLICABILITY_BATCH,
+                                        lambda parsed, refs=ids: verify_applicability(parsed, refs, text))
+            decided.update(part)
+        except LLMUnavailable:
+            continue
+    for release_id, entries in output.items():
+        for position, entry in enumerate(entries):
+            found = decided.get((release_id, entry['kind'], entry['index']))
+            if found:
+                entries[position] = found
+    return output
+
+
 async def analyze_applicability(release: Release, app: AppRecord, settings: Settings, *,
                                 log_call: LogCall = lambda _: None) -> Release:
-    classification = release.classification or {}
-    fallback = conservative_applicability(classification)
-    if not fallback:
-        return release.model_copy(update={'applicability': []})
-    text = profile_text(sanitize_profile(app.profile))
-    items = {kind: classification.get(kind, []) for kind in ('security', 'breaking', 'migration')}
-    payload = {'app': redact_text(app.name, private=True), 'version': release.version,
-               'release_items': items, 'profile_json': text}
-    try:
-        result, _ = await _structured('local', settings.local_model, APPLICABILITY_PROMPT_VERSION,
-                                     payload, Applicability, settings, None, log_call, release, 0,
-                                     lambda parsed: verify_applicability(parsed, classification, release.notes, text))
-    except LLMUnavailable:
-        result = fallback
-    return release.model_copy(update={'applicability': result})
+    """Single-release form of analyze_app_applicability."""
+    result = await analyze_app_applicability(app, [release], settings, log_call=log_call)
+    return release.model_copy(update={'applicability': result[release.id]})

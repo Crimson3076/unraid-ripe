@@ -51,3 +51,19 @@ No live Unraid installation, real HA token, household script or phone delivery
 was accessed in this cloud task. The registry publishing workflow is unchanged:
 this repository still uses a locally built image, so deployments must rebuild
 after pulling the updated source.
+
+## Line labelling pipeline and UI rework · 2026-12-09
+
+- `python -m pytest -q`: **397 passed** (4 jsdom-dependent skips without `RIPE_JSDOM`; all five jsdom UI suites
+  pass with it). New tests cover note segmentation (attribution trimming, contributor sections, fenced code,
+  bot bumps, advisory IDs, negated "breaking"), id-based label verification, the riskier-label merge for second
+  opinions, partial batch failure, per-app applicability batching, rollups/rollback built from labels, manifest
+  pin pairing, concurrent request sharing in the collector, verdict chips and the key/value profile editor.
+- End-to-end poll against a local fake Ollama: requests carry a JSON schema in `format`, `num_ctx` 8192 and
+  `keep_alive` 1m; a four-release span took four small calls (three label batches, one applicability call), an
+  all-dependency-bump release took none, and a second poll took none.
+- Chromium at 390px and 1400px: overview and app pages render without page errors; the app page no longer
+  scrolls horizontally on phones (was 559px wide at a 390px viewport).
+
+Not verified here: real model label quality on live notes, and the GHCR image build (runs in CI after merge).
+The first check after upgrading relabels pending releases once, because the prompt changed.
