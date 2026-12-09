@@ -4,7 +4,7 @@ Return ONLY this JSON object, with exactly one entry for every input id, in inpu
 {"items":[{"id":1,"category":"fix","text":"short plain-English restatement","severity":"none","notable":false}]}
 category, choose one:
 - breaking: existing setups can stop working or behave differently after updating (removed options, changed defaults, dropped platforms, renamed settings, incompatible APIs)
-- migration: the user must do something during or after updating (database or config migration, manual step, re-run setup, change an env var)
+- migration: a person running this app must take a specific manual step to update safely (edit config or env vars, run a command, change a volume or mount, re-authenticate). Not migration: automatic database migrations, internal refactors, project API changes that do not touch the user's setup, release-process news, or known issues
 - security: fixes a vulnerability, CVE, advisory, authentication/permission flaw or data exposure
 - deprecation: still works but is scheduled for removal; the user should plan a change
 - feature: something new the user can use
@@ -14,6 +14,7 @@ category, choose one:
 - docs: documentation only
 - skip: not a change (thanks, links, release housekeeping, headings, marketing)
 Rules:
+- Use breaking/migration/deprecation sparingly: most lines in a release are fix, feature or under_the_hood.
 - Judge by meaning, not keywords. "No migration needed" or "not a breaking change" is NOT migration or breaking. A section heading such as "Breaking Changes" is strong evidence, but label each line by what it says.
 - text: at most 15 words, restating only what the item says. No new facts, versions, commands or advice. Use "" for skip.
 - severity: "none" unless category is security; then low, medium, high or critical, and only high or critical when the item itself says so or describes remote/unauthenticated exploitation.

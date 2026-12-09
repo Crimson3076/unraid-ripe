@@ -806,3 +806,79 @@ async def test_concurrent_identical_lookups_share_one_request():
         http = CachedHTTP(client, cache.get, cache.__setitem__)
         results = await asyncio.gather(*(http.get('https://api.github.com/repos/o/r/releases') for _ in range(5)))
     assert len(hits) == 1 and all(r == results[0] for r in results)
+
+
+async def test_label_repo_carried_from_a_previous_scan_stays_automatic():
+    # tdarr: the OCI label points at a private repo. Once stored, it must still be treated as detected
+    # (dropped with a hint on 404), not as the user's own mapping that errors on every check.
+    label = {'org.opencontainers.image.source': 'https://github.com/HaveAGitGat/tdarr_express_be'}
+    def handler(request):
+        return httpx.Response(200, json=[{'Id': 'a' * 64, 'Names': ['/tdarr'], 'Image': 'ghcr.io/haveagitgat/tdarr:latest', 'Labels': label}])
+    previous = AppRecord(id='docker:tdarr', name='tdarr', source='docker', upstream_repo='HaveAGitGat/tdarr_express_be',
+                         detected={'invalid_mapping': {'repo': 'HaveAGitGat/tdarr_express_be', 'status': 404, 'at': 9e12, 'token': ''}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url='http://docker') as client:
+        apps = await DockerReader(client).apps({}, {'docker:tdarr': previous})
+    assert apps[0].upstream_repo == 'HaveAGitGat/tdarr_express_be' and apps[0].detected.get('upstream_auto') is True
+    user = previous.model_copy(update={'upstream_repo': 'someone/else'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url='http://docker') as client:
+        apps = await DockerReader(client).apps({}, {'docker:tdarr': user})
+    assert apps[0].upstream_repo == 'someone/else' and not apps[0].detected.get('upstream_auto')
+
+
+@pytest.mark.parametrize('installed,pages,error', [('v0.24.1300', [1, 2, 3, 4, 5], False),  # passed at page 3, two more for a base
+                                                   (None, [1, 2], False),                      # unknown version: newest 200
+                                                   ('v0.24.10', list(range(1, 11)), True)])    # never reached: span unknown
+async def test_daily_release_projects_do_not_exhaust_the_page_limit(installed, pages, error):
+    from ripe.sources.collector import CachedHTTP, SourceError, github_releases
+    seen = []
+    def handler(request):
+        page = int(request.url.params['page'])
+        seen.append(page)
+        top = 1500 - (page - 1) * 100
+        return httpx.Response(200, json=[{'id': n, 'tag_name': f'v0.24.{n}', 'body': 'x', 'published_at': '2026-10-01T00:00:00Z'} for n in range(top, top - 100, -1)])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        call = github_releases(CachedHTTP(client), 'Jackett/Jackett', 'docker:jackett', None, installed)
+        if error:
+            with pytest.raises(SourceError):
+                await call
+        else:
+            assert len(await call) == len(pages) * 100
+    assert seen == pages
+
+
+async def test_private_image_is_a_note_not_an_error(monkeypatch, tmp_path):
+    from ripe.models import Settings
+    from ripe.sources import collector
+    from ripe.ripeness import build_view
+    socket = tmp_path / 'docker.sock'
+    socket.touch()
+    app = AppRecord(id='docker:homebot', name='homebot', source='docker', image='ghcr.io/crimson/homebot:latest', installed_digest='sha256:' + 'a' * 64)
+    async def docker_apps(self, *args, **kwargs):
+        return [app]
+    async def registry_meta(self, *args, **kwargs):
+        raise collector.SourceError('Registry: HTTP 401')
+    async def no_unraid(*args, **kwargs):
+        return []
+    monkeypatch.setattr(collector.DockerReader, 'apps', docker_apps)
+    monkeypatch.setattr(collector.RegistryReader, 'metadata', registry_meta)
+    monkeypatch.setattr(collector, 'unraid_releases', no_unraid)
+    apps, _, errors = await collector.collect(Settings(), docker_socket=str(socket), unraid_version_file=str(tmp_path / 'none'))
+    found = next(a for a in apps if a.id == 'docker:homebot')
+    assert not any(e['source'] == 'docker:homebot' for e in errors)
+    assert build_view(found, [], Settings()).reason.startswith('Private image')
+
+
+async def test_codeberg_images_use_the_standard_registry_flow():
+    from ripe.sources.collector import RegistryReader, parse_image
+    assert parse_image('codeberg.org/forgejo/forgejo:9') == ('codeberg.org', 'forgejo/forgejo', '9')
+    calls = []
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.host == 'codeberg.org' and request.url.path == '/v2/token':
+            return httpx.Response(200, json={'token': 'anon'})
+        if 'authorization' not in request.headers:
+            return httpx.Response(401, headers={'www-authenticate': 'Bearer realm="https://codeberg.org/v2/token",service="container_registry"'})
+        return httpx.Response(200, json={'name': 'forgejo/forgejo', 'tags': ['9', '9.0.1']})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await RegistryReader(client, min_interval=0).request('codeberg.org', 'forgejo/forgejo', 'tags/list?n=1000')
+    assert response.json()['tags'] == ['9', '9.0.1'] and any('/v2/token' in c for c in calls)

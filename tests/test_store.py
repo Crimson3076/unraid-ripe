@@ -106,3 +106,23 @@ def test_resolved_errors_are_pruned_after_retention(tmp_path):
     sources = [json.loads(r[0])['source'] for r in db.db.execute('SELECT data FROM errors')]
     assert sorted(sources) == ['open', 'recent']
     db.close()
+
+
+def test_saving_a_release_does_not_reread_the_whole_app_and_skips_unchanged_rows(tmp_path, monkeypatch):
+    from ripe.models import Release
+    store = Store(tmp_path / 'ripe.sqlite3', [])
+    for i in range(50):
+        store.save_release(Release(id=f'github:o/r:{i}', app_id='a', version=f'1.{i}.0', notes='n'))
+    parsed = []
+    original = Release.model_validate_json
+    monkeypatch.setattr(Release, 'model_validate_json', classmethod(lambda cls, raw: parsed.append(1) or original(raw)))
+    store.save_release(Release(id='github:o/r:50', app_id='a', version='1.50.0', notes='n'))
+    store.save_release(Release(id='github:o/r:3', app_id='a', version='1.3.0', notes='n'))  # unchanged
+    assert parsed == []
+    # Same version from a lower-ranked source is still replaced by / kept behind the public record.
+    store.save_release(Release(id='ha:update.a:1.3.0', app_id='a', version='v1.3.0', notes='summary'))
+    assert [r.id for r in store.releases('a') if r.version.endswith('1.3.0')] == ['github:o/r:3']
+    store.delete_releases('a')
+    store.save_release(Release(id='ha:update.a:1.3.0', app_id='a', version='1.3.0', notes='summary'))
+    assert [r.id for r in store.releases('a')] == ['ha:update.a:1.3.0']
+    store.close()

@@ -6,6 +6,7 @@ suffix is stripped because upstream release notes refer to the app version.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from packaging.version import InvalidVersion, Version
 
 _PREFIX = re.compile(r"^(?:version[-_]|release[-_]|v(?=\d))", re.I)
@@ -19,6 +20,7 @@ _PACKAGING = re.compile(r"(?:ubu\d+|[-_]r\d+)$", re.I)
 _DATE = re.compile(r"^(?:RELEASE[.-])?(\d{4})[-.](\d{2})[-.](\d{2})(?:[Tt](\d{2})[-:](\d{2})[-:](\d{2})[Zz]?)?$")
 
 
+@lru_cache(maxsize=65536)
 def normalize_version(value: str | None) -> str | None:
     if not value:
         return None
@@ -38,7 +40,10 @@ def normalize_version(value: str | None) -> str | None:
         return None
 
 
+@lru_cache(maxsize=65536)
 def parse_version(value: str | None) -> Version | None:
+    """Cached: the dashboard compares the same version strings hundreds of thousands of times.
+    Version objects are immutable, so sharing them is safe."""
     normalized = normalize_version(value)
     return Version(normalized) if normalized is not None else None
 
