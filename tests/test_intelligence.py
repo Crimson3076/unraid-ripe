@@ -239,10 +239,19 @@ async def test_local_call_uses_small_context_keep_alive_and_schema(monkeypatch):
             sent.update(json)
             return Response()
     monkeypatch.setattr(service.httpx, 'AsyncClient', Client)
-    settings = Settings(ollama_url='http://10.0.0.5:11434', local_context=4096, local_keep_alive='0')
+    settings = Settings(ollama_url='http://10.0.0.5:11434', local_context=16384, local_keep_alive='0')
     await classify_release(release(), app(), settings)
-    assert sent['options']['num_ctx'] == 4096 and sent['keep_alive'] == '0'
+    assert sent['options']['num_ctx'] == 16384 and sent['keep_alive'] == '0'
     assert isinstance(sent['format'], dict) and sent['format']['additionalProperties'] is False
+
+
+def test_num_ctx_stays_at_the_setting_and_doubles_only_when_needed():
+    from ripe.intelligence.service import local_num_ctx
+    settings = Settings(local_context=8192, local_max_output=4096)
+    assert local_num_ctx('p' * 900, 'x' * 6000, settings) == 8192
+    assert local_num_ctx('p' * 900, 'é' * 6000, settings) == 16384   # dense non-Latin text
+    assert local_num_ctx('p', 'x' * 400_000, settings) == 32768        # capped
+    assert local_num_ctx('p', 'x', Settings(local_context=65536)) == 65536
 
 
 # --- applicability --------------------------------------------------------------------------------

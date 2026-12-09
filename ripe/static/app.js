@@ -544,7 +544,7 @@
     $('#settings-form').onsubmit=async e=>{
       e.preventDefault();const form=e.currentTarget;const data=new FormData(form);const button=$('button[type=submit]',form);button.disabled=true;clearError('#settings-error');
       const fields=['quiet_start','quiet_end','timezone','digest_time','dashboard_url','ollama_url','local_model','local_keep_alive','gemini_model','classification_provider','notification_script','notification_channel','npm_database_path','cloudflared_config_path'];const values={};fields.forEach(name=>values[name]=data.get(name));
-      ['patch_soak_days','poll_hours','digest_weekday','local_context'].forEach(name=>values[name]=Number(data.get(name)));
+      ['patch_soak_days','poll_hours','analysis_minutes','digest_weekday','local_context'].forEach(name=>values[name]=Number(data.get(name)));
       ['patch_exception','notifications_enabled','second_opinion','include_stopped'].forEach(name=>values[name]=form.elements.namedItem(name).checked);
       values.soak_days={infrastructure:Number(data.get('soak_infrastructure')),internet:Number(data.get('soak_internet')),general:Number(data.get('soak_general'))};
       values.notification_people=String(data.get('notification_people')).split(',').map(x=>x.trim()).filter(Boolean);

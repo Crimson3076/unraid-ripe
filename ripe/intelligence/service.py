@@ -26,6 +26,8 @@ APPLICABILITY_PROMPT_VERSION = 'applicability-v2'
 PROMPTS = (PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION)
 MAX_NOTES = 500_000
 APPLICABILITY_BATCH = 40
+CTX_MARGIN = 1024
+MAX_NUM_CTX = 32768
 LogCall = Callable[[dict[str, Any]], None]
 
 
@@ -62,6 +64,22 @@ def _audit(log_call: LogCall, **entry: Any) -> None:
     log_call(sanitize_value(entry, private=True))
 
 
+def _estimate_tokens(text: str) -> int:
+    # ASCII is about 3 chars/token (JSON is dense); other scripts are closer to 1 token/char.
+    ascii_chars = len(text.encode('ascii', 'ignore'))
+    return ascii_chars // 3 + (len(text) - ascii_chars)
+
+
+def local_num_ctx(prompt: str, user: str, settings: Settings) -> int:
+    """The configured context, doubled only when this request would not fit (prompt + input + output + margin).
+    Doubling keeps the number of distinct sizes small, so Ollama rarely reloads the model."""
+    needed = _estimate_tokens(prompt) + _estimate_tokens(user) + settings.local_max_output + CTX_MARGIN
+    size = settings.local_context
+    while size < needed and size < MAX_NUM_CTX:
+        size *= 2
+    return size
+
+
 async def _call_model(provider: str, model: str, prompt: str, payload: dict,
                       settings: Settings, key: str | None, schema: dict | None = None) -> str:
     user = json.dumps(payload, ensure_ascii=False)
@@ -74,7 +92,7 @@ async def _call_model(provider: str, model: str, prompt: str, payload: dict,
                 'format': schema or 'json',
                 'keep_alive': settings.local_keep_alive,
                 'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user}],
-                'options': {'temperature': 0, 'num_ctx': settings.local_context,
+                'options': {'temperature': 0, 'num_ctx': local_num_ctx(prompt, user, settings),
                             'num_predict': settings.local_max_output},
             })
         if response.status_code != 200:

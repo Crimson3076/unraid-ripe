@@ -27,6 +27,7 @@ from .demo import seed_demo
 
 UNKNOWN_SPAN_CAP = 3
 ROLLBACK_PRIORITY = (9, 9)
+BACKLOG_COOLDOWN = 600
 
 
 def rollup_latest(app: AppRecord, pending: list[Release]) -> str | None:
@@ -332,6 +333,10 @@ class Coordinator:
 
     async def poll(self):
         if self.demo or self.lock.locked():
+            if not self.lock.locked():
+                # Nothing else is running to clear the flag request_poll() set.
+                self.polling = False
+                self.progress.finish(None)
             return
         async with self.lock:
             self.polling = True
@@ -419,9 +424,8 @@ class Coordinator:
                             skipped += 1
                             continue
                         if in_window:
-                            if labelled(release):
-                                self.store.save_release(release)
-                            else:
+                            self.store.save_release(release)
+                            if not labelled(release):
                                 queue.append((ROLLBACK_PRIORITY + (len(queue),), len(queue), app, release, generation))
                             continue
                         if release.id not in analysed:
@@ -432,13 +436,24 @@ class Coordinator:
                             self.store.save_release(release)
                             skipped += 1
                             continue
+                        # Saved now so a new version shows up at once; labels follow as the queue is worked.
+                        self.store.save_release(release)
                         queue.append((priority(app, release, analysed[release.id]), len(queue), app, release, generation))
                     refresh.append((app, generation))
+                self.record_collection(apps, errors)
                 queue.sort(key=lambda item: item[:2])
+                started_analysis = time.monotonic()
+                budget = settings.analysis_minutes * 60
+                over_budget = lambda: time.monotonic() - started_analysis > budget
+                backlog = 0
                 self.store.set('analysis_progress', {'done': 0, 'total': len(queue)})
                 self.progress.begin_analysis(len(queue), skipped)
                 # Phase 1: label releases. Public labels are shared by every app on the same upstream.
                 for done, (_, _, app, release, generation) in enumerate(queue):
+                    if over_budget():
+                        # Time is up: the rest stays queued and continues after a short cooldown.
+                        backlog = len(queue) - done
+                        break
                     if self.store.get('generation:' + app.id, 0) != generation:
                         self.progress.release_done(app.name)
                         continue
@@ -480,27 +495,21 @@ class Coordinator:
                         if not applicability_refs(current):
                             result = {r.id: [] for r in current}
                             self.store.set(cache, result)
-                        elif await ready():
+                        elif not over_budget() and await ready():
                             result = await analyze_app_applicability(app, current, settings, log_call=self.store.log_llm)
                             # Keep only complete answers; anything unverified is asked again next check.
                             if all(entry.get('verified') for entries in result.values() for entry in entries):
                                 self.store.set(cache, result)
                         else:
+                            backlog += 1 if over_budget() else 0
                             result = {r.id: conservative_applicability(r.classification) for r in current}
                     if self.store.get('generation:' + app.id, 0) != generation:
                         continue
                     for release in current:
                         release.applicability = result.get(release.id) or conservative_applicability(release.classification)
                         self.store.save_release(release)
-                # Mark a source failure as stale rather than silently deleting its
-                # previous records; these visible errors prevent a fresh-data claim.
-                current_ids = {a.id for a in apps}
-                for prior in self.store.apps():
-                    if prior.id not in current_ids:
-                        prior.error = 'Not seen in the latest collection; source may be unavailable. Last known data shown.'
-                        self.store.save_app(prior)
-                self.store.set('last_poll',utcnow().isoformat())
-                self.store.set('poll_errors',errors)
+                self.store.set('analysis_backlog', backlog)
+                self.store.set('analysis_finished_at', utcnow().isoformat())
                 failing = {str(e.get('source')) for e in errors}
                 if local_ready is False:
                     failing.add('ollama')
@@ -524,6 +533,18 @@ class Coordinator:
                     self.progress.start()
                     self.poll_task = asyncio.create_task(self.poll())
 
+    def record_collection(self, apps: list[AppRecord], errors: list[dict]) -> None:
+        """Versions are known as soon as collection ends: "last checked" moves now, not after model work."""
+        # Mark a source failure as stale rather than silently deleting its
+        # previous records; these visible errors prevent a fresh-data claim.
+        current_ids = {a.id for a in apps}
+        for prior in self.store.apps():
+            if prior.id not in current_ids:
+                prior.error = 'Not seen in the latest collection; source may be unavailable. Last known data shown.'
+                self.store.save_app(prior)
+        self.store.set('last_poll', utcnow().isoformat())
+        self.store.set('poll_errors', errors)
+
     async def notify(self):
         if not self.store.get('last_poll'):
             return
@@ -534,7 +555,12 @@ class Coordinator:
         if not self.demo:
             last = self.store.get('last_poll')
             elapsed = (utcnow()-datetime.fromisoformat(last)).total_seconds() if last else float('inf')
+            finished = self.store.get('analysis_finished_at')
+            since = (utcnow()-datetime.fromisoformat(finished)).total_seconds() if finished else float('inf')
             if elapsed >= self.settings().poll_hours*3600:
+                self.request_poll()
+            elif self.store.get('analysis_backlog') and since >= BACKLOG_COOLDOWN:
+                # Analysis ran out of time last check: continue (collection is cached, labels already done are kept).
                 self.request_poll()
             if not self.polling:
                 await self.notify()

@@ -73,6 +73,8 @@ class Settings(BaseModel):
     quiet_end: str = "09:00"
     poll_hours: int = Field(default=12, ge=1, le=168)
     analysis_cap: int = Field(default=15, ge=1, le=500)
+    # Model time per check; anything left continues after a short cooldown.
+    analysis_minutes: int = Field(default=20, ge=1, le=1440)
     rollback_window: int = Field(default=3, ge=0, le=10)
     digest_weekday: int = Field(default=0, ge=0, le=6)
     digest_time: str = "09:00"

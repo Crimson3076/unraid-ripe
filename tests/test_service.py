@@ -291,3 +291,74 @@ async def test_rollup_and_rollback_are_built_from_labels_without_a_model(tmp_pat
     assert [i['text'] for i in view.rollup['groups']['action']]==['Needs a config change']
     assert view.rollup['groups']['fixes'][0]['release']=='1.4.0'
     assert {i['text'] for g in view.rollback['groups'].values() for i in g}=={'Old fix','Kept feature'}
+
+
+@pytest.mark.asyncio
+async def test_last_checked_is_recorded_before_any_model_work(tmp_path,monkeypatch):
+    app,releases=_many(2)
+    manager=Coordinator(runtime(tmp_path))
+    seen=[]
+    async def collect(*args,**kwargs):
+        return [app],releases,[]
+    async def ready(*args):
+        return True
+    async def classify(release,app_,settings,**kwargs):
+        seen.append((manager.store.get('last_poll'),{r.version for r in manager.store.releases('big')}))
+        return release.model_copy(update={'classification':{'status':'ok','items':[],'tags':[]},'classification_key':classification_key(release,app_,settings)})
+    monkeypatch.setattr(service,'collect',collect)
+    monkeypatch.setattr(service,'classify_release',classify)
+    monkeypatch.setattr(manager,'local_ready',ready)
+    try:
+        await manager.poll()
+    finally:
+        manager.close()
+    assert seen and all(last for last,_ in seen)
+    assert seen[0][1]=={'1.1.0','1.2.0'}  # new versions are visible while labelling runs
+
+
+@pytest.mark.asyncio
+async def test_analysis_stops_at_its_time_budget_and_the_backlog_continues(tmp_path,monkeypatch):
+    app,releases=_many(5)
+    manager=Coordinator(runtime(tmp_path))
+    clock=[0.0]
+    monkeypatch.setattr(service.time,'monotonic',lambda: clock[0])
+    calls=[]
+    async def collect(*args,**kwargs):
+        return [app],releases,[]
+    async def ready(*args):
+        return True
+    async def classify(release,app_,settings,**kwargs):
+        calls.append(release.version)
+        clock[0]+=11*60  # each release takes 11 minutes on a slow CPU
+        return release.model_copy(update={'classification':{'status':'ok','items':[],'tags':[]},'classification_key':classification_key(release,app_,settings)})
+    monkeypatch.setattr(service,'collect',collect)
+    monkeypatch.setattr(service,'classify_release',classify)
+    monkeypatch.setattr(manager,'local_ready',ready)
+    started=[]
+    monkeypatch.setattr(manager,'request_poll',lambda: started.append(1) or True)
+    try:
+        await manager.poll()
+        assert len(calls)==2 and manager.store.get('analysis_backlog')==3
+        pending=manager.view('big')
+        assert pending.status=='unknown' and pending.reason.startswith('Analysis pending')
+        await manager.cycle()
+        assert started==[]  # cooldown first
+        manager.store.set('analysis_finished_at',(utcnow()-timedelta(minutes=11)).isoformat())
+        await manager.cycle()
+        assert started==[1]
+        await manager.poll()
+        assert calls[2:4]==['1.3.0','1.2.0'] and manager.store.get('analysis_backlog')==1
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_poll_that_cannot_run_clears_the_polling_flag(tmp_path):
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        manager.polling=True
+        manager.demo=True
+        await manager.poll()
+        assert manager.polling is False
+    finally:
+        manager.close()
