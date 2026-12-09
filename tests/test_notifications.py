@@ -213,7 +213,7 @@ async def test_sidecar_security_fixes_alert_separately(store):
     settings = configured_settings(timezone='UTC', quiet_start='00:00', quiet_end='00:00')
     def view(version):
         side = AppView(app=AppRecord(id='docker:db', name='db', source='docker'), status='recommended_now', status_label='Recommended now',
-                       pending=[Release(id='docker:db:'+version, app_id='docker:db', version=version, notes='n', classification={'security': [{'description': 'd', 'evidence': 'n', 'severity': 'high'}]})])
+                       pending=[Release(id='docker:db:'+version, app_id='docker:db', version=version, notes='n', classification={'security': [{'description': 'd', 'evidence': 'critical fix', 'severity': 'high'}]})])
         return AppView(app=AppRecord(id='docker:app', name='app', source='docker'), status='recommended_now', status_label='Recommended now', sidecars=[side])
     now = instant('2026-10-27T12:00:00Z')
     for version in ('16.2.0', '16.2.0', '16.3.0'):

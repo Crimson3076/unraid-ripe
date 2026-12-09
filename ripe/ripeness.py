@@ -57,9 +57,22 @@ def advisory_ids(release: Release) -> list[str]:
     return sorted({m.upper() for m in _ADVISORY.findall(text)} & {m.upper() for m in _ADVISORY.findall(release.notes or "")})
 
 
+_SEVERE_WORDS = re.compile(r"\bcritical\b|\bhigh[- ]severity\b|\bsevere\b|remote code|\bRCE\b|arbitrary code|unauthenticated|"
+                           r"pre-?auth|auth(?:entication)?[- ]bypass|privilege escalation|CVSS[^0-9]{0,12}(?:[7-9](?:\.\d)?|10)", re.I)
+
+
+def _severity(item: dict) -> str:
+    """A model's high/critical is urgent only when the release line itself supports it; otherwise medium.
+    (Seen live: a routine dependency bump labelled critical.) Advisory IDs are urgent on their own."""
+    severity = str(item["severity"]).lower()
+    if severity in _URGENT_SEVERITY and not _SEVERE_WORDS.search(f"{item.get('evidence') or ''}"):
+        return "medium"
+    return severity
+
+
 def _security_severities(release: Release) -> list[str]:
     items = _classification(release).get("security", [])
-    return sorted({str(item["severity"]).lower() for i, item in enumerate(items)
+    return sorted({_severity(item) for i, item in enumerate(items)
                    if item.get("evidence") and item.get("severity") and _applicable(release, "security", i)})
 
 
@@ -144,24 +157,53 @@ def _sort_releases(releases: list[Release]) -> list[Release]:
     return sorted(releases, key=lambda r: parse_version(r.version))
 
 
+def _newer_dates(pending: list[Release]) -> dict[str, tuple[datetime | None, bool]]:
+    """For each release: the earliest publish date among strictly newer pending releases, and whether any of
+    them has no date. One pass from the newest version down instead of comparing every pair."""
+    parsed = sorted(((v, r) for r in pending if (v := parse_version(r.version)) is not None), key=lambda item: item[0], reverse=True)
+    result: dict[str, tuple[datetime | None, bool]] = {}
+    earliest: datetime | None = None
+    undated = False
+    index = 0
+    while index < len(parsed):
+        version = parsed[index][0]
+        same = []
+        while index < len(parsed) and parsed[index][0] == version:
+            same.append(parsed[index][1])
+            index += 1
+        for release in same:
+            result[release.id] = (earliest, undated)
+        for release in same:
+            if release.published_at is None:
+                undated = True
+            else:
+                date = _aware(release.published_at)
+                earliest = date if earliest is None or date < earliest else earliest
+    return result
+
+
 def _is_ripe(release: Release, pending: list[Release], all_releases: list[Release],
-             settings: Settings, tier: str, now: datetime) -> bool:
+             settings: Settings, tier: str, now: datetime,
+             newer: dict[str, tuple[datetime | None, bool]] | None = None) -> bool:
     if release.prerelease or (v := parse_version(release.version)) is None or v.is_prerelease:
         return False
     deadline = soak_deadline(release, all_releases, settings, tier)
     if deadline is None or deadline > now:
         return False
-    newer = [r for r in pending if compare_versions(r.version, release.version) == 1]
+    earliest, undated = (newer if newer is not None else _newer_dates(pending)).get(release.id, (None, False))
     # An unknown release date cannot establish a quiet interval.
-    if any(r.published_at is None for r in newer):
+    if undated:
         return False
-    return not any(_aware(r.published_at) < deadline for r in newer)
+    return earliest is None or earliest >= deadline
 
 
 def build_view(app: AppRecord, releases: list[Release], settings: Settings,
                now: datetime | None = None) -> AppView:
     view = _build_view(app, releases, settings, now)
     if not app.error:
+        status = str(app.detected.get("registry_status") or "")
+        if view.status == "unknown" and status.startswith("Private image"):
+            view.reason = status
         return view
     # Keep proven risk cautions visible, but stale inventory cannot establish
     # that an app is current or that its newest update has completed a soak.
@@ -248,7 +290,8 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
             days_left = max(0, math.ceil((deadline - now).total_seconds() / 86400))
         else:
             security_at = None
-    ripe = [] if latest_missing else [r for r in pending if _is_ripe(r, pending, releases, settings, app.profile.tier, now)]
+    newer = _newer_dates(pending)
+    ripe = [] if latest_missing else [r for r in pending if _is_ripe(r, pending, releases, settings, app.profile.tier, now, newer)]
     target = ripe[-1] if ripe else None
     security = [r for r in pending if _security_ready(r, settings, now)]
     # The earliest version containing all known fixes is the last fixing

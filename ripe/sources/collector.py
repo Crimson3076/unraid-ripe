@@ -274,9 +274,11 @@ A :ro socket mount alone does not make the Docker daemon's API read-only.
         evidence = {}
         label_repo, template_repo = github_repo(labels.get("org.opencontainers.image.source")), tpl.get("repo")
         upstream = previous.upstream_repo if previous and previous.upstream_repo else label_repo or template_repo
-        if label_repo and upstream == label_repo and not (previous and previous.upstream_repo):
+        # A repo carried over from the last scan is still automatic when it is what the label or template says;
+        # otherwise a dead label repo would be treated as the user's own mapping and error on every check.
+        if label_repo and upstream and upstream.lower() == label_repo.lower():
             evidence["upstream_repo"] = "OCI image source label"
-        elif template_repo and upstream == template_repo and not (previous and previous.upstream_repo):
+        elif template_repo and upstream and upstream.lower() == template_repo.lower():
             evidence["upstream_repo"] = "Unraid template Project/Support link"
         if not (previous and previous.upstream_repo) and repo.startswith("linuxserver/") and repo.split("/", 1)[1] in LINUXSERVER_UPSTREAM:
             upstream = LINUXSERVER_UPSTREAM[repo.split("/", 1)[1]]
@@ -332,6 +334,7 @@ IMAGE_LABELS = ("org.opencontainers.image.base.name", "org.opencontainers.image.
 MANIFEST_FILE = re.compile(r"(?:^|/)(?:package\.json|requirements[\w.-]*\.txt|pyproject\.toml|composer\.json|go\.mod)$")
 MAX_TAG_PAGES = 10
 COLLECT_CONCURRENCY = 6
+PRIVATE_REGISTRY = re.compile(r"Registry: (?:authentication )?HTTP 40[13]")
 MAX_RETRY_WAIT = 30
 MAX_ATTEMPTS = 3
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
@@ -385,8 +388,11 @@ def is_public_address(value: str) -> bool:
 
 
 class RegistryReader:
-    HOSTS = {"registry-1.docker.io", "ghcr.io", "lscr.io"}
-    TOKEN_HOSTS = {"auth.docker.io", "ghcr.io", "lscr.io"}
+    # Public registries that speak the standard v2 API with anonymous pull tokens. Token realms stay allowlisted.
+    HOSTS = {"registry-1.docker.io", "ghcr.io", "lscr.io", "codeberg.org", "quay.io", "registry.gitlab.com",
+             "public.ecr.aws", "gcr.io", "mcr.microsoft.com"}
+    TOKEN_HOSTS = {"auth.docker.io", "ghcr.io", "lscr.io", "codeberg.org", "quay.io", "gitlab.com",
+                   "public.ecr.aws", "gcr.io"}
     KEPT_HEADERS = ("docker-content-digest", "link")
 
     def __init__(self, client: httpx.AsyncClient, cache_get=None, cache_set=None, min_interval: float = 0.25, sleep=asyncio.sleep):
@@ -661,6 +667,7 @@ async def github_releases(http: CachedHTTP, repo: str, app_id: str, token: str |
     if token:
         headers["Authorization"] = "Bearer " + token
     releases = []
+    reached = 0
     for page in range(1, 11):
         data = await http.get(f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}", headers=headers, source="GitHub")
         if not isinstance(data, list):
@@ -674,17 +681,26 @@ async def github_releases(http: CachedHTTP, repo: str, app_id: str, token: str |
             releases.append(Release(id=f"github:{repo}:{item.get('id', version)}", app_id=app_id, version=version, published_at=date(item.get("published_at")), prerelease=bool(item.get("prerelease")), notes=str(item.get("body") or ""), source_url=f"https://github.com/{repo}/releases/tag/{quote(version, safe='')}"))
         if len(data) < 100:
             break
-        # We intentionally retain historical base releases for the patch rule.
-        if installed_version:
-            target = version_parts(installed_version)
-            known = [k for r in releases if (k := version_parts(r.version))]
-            if target and known and min(known) < target and any(len(k)>=3 and k[:2]==target[:2] and k[2]==0 for k in known):
+        target = version_parts(installed_version)
+        if not target:
+            # Unknown installed version: the span is dated by the image, so the newest releases are enough.
+            if page >= 2:
+                break
+            continue
+        known = [k for r in releases if (k := version_parts(r.version))]
+        if known and min(known) < target:
+            # We intentionally retain historical base releases for the patch rule, but only look a little further:
+            # projects that release daily (Jackett) bury x.y.0 thousands of releases back.
+            reached = reached or page
+            if any(len(k) >= 3 and k[:2] == target[:2] and k[2] == 0 for k in known) or page - reached >= 2:
                 break
     else:
         # Page limit reached without proving coverage of the pending span. Creation order is not
         # version order, so dropped pages could hold pending releases; do not report "up to date".
         # A history with no parseable versions has nothing to mis-rank, so it is not an error.
-        if any(version_parts(r.version) for r in releases):
+        target = version_parts(installed_version)
+        known = [k for r in releases if (k := version_parts(r.version))]
+        if known and not (target and min(known) < target):
             raise SourceError("GitHub: release history exceeded 1000 records; narrow repository mapping or inspect manually")
     return releases
 
@@ -1030,11 +1046,15 @@ async def collect(settings: Settings, *, github_token: str | None = None, ha_tok
                             app.installed_version = app.installed_version or previous.installed_version
                         app.detected["registry_status"] = "Registry rate limited; last known data kept, retrying next poll"
                     except SourceError as exc:
-                        error(app.id, str(exc))
+                        if PRIVATE_REGISTRY.fullmatch(str(exc)):
+                            # A private image: Ripe has no registry login, so this is a fact about the app, not a failure.
+                            app.detected["registry_status"] = "Private image: the registry needs a login, so new versions are not checked"
+                        else:
+                            error(app.id, str(exc))
                     except PARSE_ERRORS:
                         error(app.id, "Registry: parse error")
                 flagged = (existing[app.id].detected.get("invalid_mapping") if app.id in existing else None) or {}
-                if app.upstream_repo and str(flagged.get("repo", "")).lower() == app.upstream_repo.lower() \
+                if app.upstream_repo and not app.detected.get("upstream_auto") and str(flagged.get("repo", "")).lower() == app.upstream_repo.lower() \
                         and flagged.get("token") == token_fingerprint(github_token) and time.time() - float(flagged.get("at") or 0) < MAPPING_RETRY_SECONDS:
                     # Known to 404: keep the flag until the mapping or token changes, or the retry window passes.
                     app.detected["invalid_mapping"] = flagged

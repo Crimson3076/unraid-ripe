@@ -97,7 +97,7 @@ def test_unquoted_security_claim_is_not_a_security_fix():
 
 def test_later_security_fix_not_omitted():
     rs=[release('1.1.0',15,classification={'tags':['security'],'security':[{'evidence':'Security fix.'}]}),
-        release('1.2.0',2,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix.'}]}),release('1.3.0',1)]
+        release('1.2.0',2,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix for a high-severity vulnerability.'}]}),release('1.3.0',1)]
     assert build_view(app(),rs,Settings(),NOW).recommended_version == '1.2.0'
 
 
@@ -199,7 +199,7 @@ def test_stale_ripe_or_current_record_cannot_claim_fresh_readiness():
 
 
 def test_stale_data_retains_supported_security_warning():
-    r=release('1.1.0',2,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix.'}]})
+    r=release('1.1.0',2,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix for a high-severity vulnerability.'}]})
     v=build_view(app(error='Source failed'),[r],Settings(),NOW)
     assert v.status == 'recommended_now'
     assert v.recommended_version == '1.1.0'
@@ -215,7 +215,7 @@ def test_stale_data_retains_read_first_caution():
 
 def test_latest_only_evidenced_security_overrides_soak_and_targets_latest():
     a=app(latest_version='1.1.0',latest_only=True,installed_digest='sha256:old',latest_digest='sha256:new',image_changed_at=NOW-timedelta(days=1))
-    r=release('1.1.0',1,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix.'}]})
+    r=release('1.1.0',1,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix for a high-severity vulnerability.'}]})
     v=build_view(a,[r],Settings(),NOW)
     assert v.status == 'recommended_now'
     assert v.recommended_version == 'latest'
@@ -263,7 +263,7 @@ def test_latest_only_model_disagreement_requires_review():
 
 
 def test_security_still_recommended_but_keyword_coverage_caution_survives():
-    r=release('1.1.0',1,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix.'}],'keyword_warnings':[{'term':'must'}]})
+    r=release('1.1.0',1,classification={'tags':['security'],'security':[{'severity':'high','evidence':'Security fix for a high-severity vulnerability.'}],'keyword_warnings':[{'term':'must'}]})
     v=build_view(app(),[r],Settings(),NOW)
     assert v.status == 'recommended_now'
     assert 'Review incomplete keyword coverage' in v.reason
@@ -295,7 +295,7 @@ def test_unrated_security_claim_recommended_after_patch_soak():
 
 def test_low_severity_security_waits_but_high_skips_soak():
     assert build_view(app(),[release('1.1.0',1,classification=SEC(severity='low'))],Settings(),NOW).status != 'recommended_now'
-    v=build_view(app(),[release('1.1.0',1,classification=SEC(severity='critical'))],Settings(),NOW)
+    v=build_view(app(),[release('1.1.0',1,classification=SEC(severity='critical',evidence='Fixes a critical remote code execution bug.'))],Settings(),NOW)
     assert v.status == 'recommended_now'
     assert 'severity critical' in v.reason
 
@@ -359,3 +359,11 @@ def test_review_reason_names_only_what_happened():
     stale = release('2.0.0', 20, model_disagreement=True, classification={'status': 'ok', 'provenance': [{}]})
     v = build_view(app('1.0.0'), [stale], Settings())
     assert 'disagreement' not in v.reason
+
+
+def test_model_severity_needs_support_from_the_line_itself():
+    # Seen live: "Update dependency fastmcp-slim to v4.1.2 [security]" labelled critical.
+    bare = build_view(app(),[release('1.1.0',1,classification=SEC(severity='critical',evidence='Update dependency fastmcp-slim to v4.1.2 [security]'))],Settings(),NOW)
+    assert bare.status != 'recommended_now' and 'critical' not in bare.reason
+    for line in ('Fixes an unauthenticated RCE in the API.', 'CVSS 9.8 path traversal fixed', 'Authentication bypass fixed'):
+        assert build_view(app(),[release('1.1.0',1,classification=SEC(severity='high',evidence=line))],Settings(),NOW).status == 'recommended_now'

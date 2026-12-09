@@ -38,12 +38,19 @@ def redact_exact(value: Any, secrets: list[str] | None = None) -> Any:
 
 
 def redact(value: Any, secrets: list[str] | None = None) -> Any:
-    if isinstance(value, dict):
-        return {str(k): '[redacted]' if SENSITIVE_KEY.search(str(k)) else redact(v, secrets) for k,v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact(v, secrets) for v in value]
-    if isinstance(value, str):
-        for secret in (*registered_secrets(), *(secrets or [])):
-            value = value.replace(secret, '[redacted]')
-        return URL_AUTH.sub(r'\1[redacted]@', TOKEN.sub('[redacted]', value))
-    return value
+    # The denylist is read once per call rather than once per string: a release holds thousands of strings.
+    known = tuple(s for s in (*registered_secrets(), *(secrets or [])) if s)
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {str(k): '[redacted]' if SENSITIVE_KEY.search(str(k)) else walk(v) for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [walk(v) for v in item]
+        if isinstance(item, str):
+            for secret in known:
+                if secret in item:
+                    item = item.replace(secret, '[redacted]')
+            return URL_AUTH.sub(r'\1[redacted]@', TOKEN.sub('[redacted]', item))
+        return item
+
+    return walk(value)

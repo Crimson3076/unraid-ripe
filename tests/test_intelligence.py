@@ -6,6 +6,7 @@ from ripe.intelligence import (classify_release, analyze_applicability, analyze_
                                public_payload, local_model_url)
 from ripe.intelligence.evidence import AppliesBatch, LabelBatch, verify_applicability, verify_labels
 from ripe.intelligence.notes import segment
+from ripe.intelligence.evidence import has_evidence
 from ripe.intelligence.service import LLMUnavailable, build_classification
 
 NOTES = ('Removed filesystem.roms_folder. RomM refuses to start if this key is set.\n'
@@ -61,6 +62,26 @@ def test_segment_keeps_exact_substrings_and_drops_noise():
     assert [i.auto for i in items] == [None, None, 'under_the_hood', 'skip', 'security']
     assert items[0].risky and not items[1].risky
     assert items[4].advisory == ['CVE-2025-12345']
+
+
+def test_real_changelog_shapes_from_the_live_log_are_handled_without_a_model():
+    # ha-mcp: bold scopes and PR links wrapped onto the next line; Unraid OS: "pkg: version x" lines.
+    notes = ("- **deps-dev**: Bump fast-uri from 3.1.7 to 3.1.9 in /site\n  ([#2817](https://github.com/a/b/pull/2817))\n"
+             "- **deps**: Update uv\n  ([#2885](https://github.com/a/b/pull/2885))\n"
+             "- **deps**: Update dependency fastmcp-slim to v4.1.2 [security]\n  ([#2818](https://github.com/a/b/pull/2818))\n"
+             "- **tools**: Add merge support for nested keys\n  ([#2801](https://github.com/a/b/pull/2801))\n"
+             "- openssh: version 10.2p1 (CVE-2026-1111)\n- libffi: version 3.5.2\n"
+             "- Upgrade guide below must be followed carefully before you start\n")
+    items = segment(notes)
+    assert [(i.auto, i.text) for i in items] == [
+        ('under_the_hood', '**deps-dev**: Bump fast-uri from 3.1.7 to 3.1.9 in /site'),
+        ('under_the_hood', '**deps**: Update uv'),
+        ('security', '**deps**: Update dependency fastmcp-slim to v4.1.2 [security]'),
+        (None, '**tools**: Add merge support for nested keys'),
+        ('security', 'openssh: version 10.2p1 (CVE-2026-1111)'),
+        ('under_the_hood', 'libffi: version 3.5.2'),
+        (None, 'Upgrade guide below must be followed carefully before you start')]
+    assert all(has_evidence(i.text, notes) for i in items)  # no wrapped link became its own line
 
 
 def test_negated_breaking_wording_is_not_risky():
