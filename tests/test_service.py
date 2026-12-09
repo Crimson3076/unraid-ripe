@@ -254,12 +254,36 @@ async def test_unknown_installed_version_never_classifies_beyond_the_newest_thre
 
 
 @pytest.mark.asyncio
-async def test_rollback_labels_only_the_three_releases_at_or_below_installed(tmp_path,monkeypatch):
+async def test_rollback_labels_only_the_window_at_or_below_installed_after_pending(tmp_path,monkeypatch):
     app,releases=_many(12,installed='1.8.0')
     calls,_=await _run(tmp_path,monkeypatch,[app],releases)
-    assert calls[-3:]==[('big','1.6.0'),('big','1.7.0'),('big','1.8.0')]
-    assert all(v not in [c for _,c in calls] for v in ('1.1.0','1.5.0'))
-    assert len(calls)==3+4
+    assert calls==[('big',v) for v in ('1.12.0','1.11.0','1.10.0','1.9.0','1.8.0')]  # default window is 1, and it goes last
+    manager=Coordinator(runtime(tmp_path/'three' if (tmp_path/'three').mkdir() is None else tmp_path))
+    try:
+        manager.store.save_settings(manager.settings().model_copy(update={'rollback_window':3}))
+    finally:
+        manager.close()
+    calls,_=await _run(tmp_path/'three',monkeypatch,[app],releases)
+    assert calls[-3:]==[('big','1.6.0'),('big','1.7.0'),('big','1.8.0')] and len(calls)==7
+
+
+def test_old_default_rollback_window_moves_to_one_once(tmp_path):
+    from ripe.store import Store
+    from ripe.models import Settings
+    store=Store(tmp_path/'ripe.sqlite3',[])
+    store.save_settings(Settings().model_copy(update={'rollback_window':3}))
+    store.close()
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        assert manager.settings().rollback_window==1
+        manager.store.save_settings(manager.settings().model_copy(update={'rollback_window':3}))
+    finally:
+        manager.close()
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        assert manager.settings().rollback_window==3  # a later choice is kept
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -280,6 +304,7 @@ async def test_rollup_and_rollback_are_built_from_labels_without_a_model(tmp_pat
     def labels(text,category):
         return {'status':'ok','tags':[],'items':[{'id':1,'category':category,'text':text,'evidence':'Fixed a crash','section':'','severity':'none','notable':False}]}
     manager=Coordinator(runtime(tmp_path))
+    manager.store.save_settings(manager.settings().model_copy(update={'rollback_window':3}))
     try:
         manager.store.save_app(app)
         for r,(text,cat) in zip(releases,[('Old fix','fix'),('Kept feature','feature'),('Needs a config change','migration'),('Crash fixed','fix')]):

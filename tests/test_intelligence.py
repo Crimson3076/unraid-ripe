@@ -76,7 +76,7 @@ async def test_labels_become_evidence_backed_classification(monkeypatch):
     call = AsyncMock(return_value=labels())
     monkeypatch.setattr(service, '_call_model', call)
     logs = []
-    result = (await classify_release(release(), app(), Settings(), log_call=logs.append)).classification
+    result = (await classify_release(release(), app(), Settings(label_rewrites=True), log_call=logs.append)).classification
     assert result['status'] == 'ok' and result['tags'] == ['breaking', 'bugfix']
     assert [b['evidence'] for b in result['breaking']] == NOTES.split('\n')[:2]
     assert result['summary'] == 'Removed roms_folder can stop startup.'
@@ -93,7 +93,7 @@ async def test_model_never_sees_rule_labelled_lines_and_all_rule_notes_skip_the_
     call = AsyncMock(return_value=json.dumps({'items': []}))
     monkeypatch.setattr(service, '_call_model', call)
     notes = '* Bump axios from 1.6.0 to 1.7.2\n* ci: run tests on arm64\n* Fixes CVE-2026-1111 in the login form'
-    result = (await classify_release(release(notes), app(), Settings())).classification
+    result = (await classify_release(release(notes), app(), Settings(label_rewrites=True))).classification
     assert call.await_count == 0
     assert result['tags'] == ['security'] and result['security'][0]['evidence'] == 'Fixes CVE-2026-1111 in the login form'
     assert result['provider'] == 'rules'
@@ -126,7 +126,7 @@ async def test_invalid_json_retries_once_then_unknown_and_logs(monkeypatch):
     call = AsyncMock(return_value='not JSON')
     monkeypatch.setattr(service, '_call_model', call)
     logs = []
-    result = await classify_release(release(), app(), Settings(), log_call=logs.append)
+    result = await classify_release(release(), app(), Settings(label_rewrites=True), log_call=logs.append)
     assert call.await_count == 2
     assert result.classification['status'] == 'unknown'
     assert [x['retry'] for x in logs] == [0, 1]
@@ -139,7 +139,7 @@ async def test_one_bad_batch_leaves_only_its_lines_unlabelled(monkeypatch):
     monkeypatch.setattr(service, 'batches', lambda items: [[i] for i in items if i.auto is None])
     call = AsyncMock(side_effect=['bad', 'bad', json.dumps({'items': [{'id': 2, 'category': 'fix', 'text': 'Search fixed', 'severity': 'none', 'notable': False}]})])
     monkeypatch.setattr(service, '_call_model', call)
-    result = (await classify_release(release('Removed the legacy importer entirely\nFixed a search bug here'), app(), Settings())).classification
+    result = (await classify_release(release('Removed the legacy importer entirely\nFixed a search bug here'), app(), Settings(label_rewrites=True))).classification
     assert result['status'] == 'ok' and result['unlabelled'] == 1 and result['confidence'] == 'low'
     assert 'unlabelled' in result['provider_errors'][-1]
 
@@ -154,7 +154,7 @@ async def test_gemini_rate_limit_falls_back_local_and_sends_only_public_items(mo
             raise LLMUnavailable('Gemini HTTP 429')
         return labels()
     monkeypatch.setattr(service, '_call_model', fake)
-    result = await classify_release(release(), app(), Settings(classification_provider='gemini'), gemini_key='x' * 20)
+    result = await classify_release(release(), app(), Settings(label_rewrites=True, classification_provider='gemini'), gemini_key='x' * 20)
     assert result.classification['provider'] == 'local'
     assert result.classification['provider_errors'] == ['gemini: Gemini HTTP 429']
     assert [x[0] for x in payloads] == ['gemini', 'local']
@@ -167,8 +167,8 @@ async def test_cached_release_makes_no_new_model_call(monkeypatch):
     from ripe.intelligence import service
     call = AsyncMock(return_value=labels())
     monkeypatch.setattr(service, '_call_model', call)
-    first = await classify_release(release(), app(), Settings())
-    second = await classify_release(first, app(), Settings())
+    first = await classify_release(release(), app(), Settings(label_rewrites=True))
+    second = await classify_release(first, app(), Settings(label_rewrites=True))
     assert second is first and call.await_count == 1
 
 
@@ -177,7 +177,7 @@ async def test_second_opinion_disagreement_keeps_the_riskier_label(monkeypatch):
     from ripe.intelligence import service
     calm = labels({1: 'fix', 2: 'fix', 3: 'skip', 4: 'fix'})
     monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=[calm, labels()]))
-    result = await classify_release(release(), app(), Settings(second_opinion=True), gemini_key='secret-key')
+    result = await classify_release(release(), app(), Settings(label_rewrites=True, second_opinion=True), gemini_key='secret-key')
     assert result.model_disagreement
     assert len(result.classification['breaking']) == 2
     assert len(result.classification['provenance']) == 2
@@ -189,7 +189,7 @@ async def test_home_assistant_notes_never_go_to_gemini_even_with_public_looking_
     call = AsyncMock(return_value=labels())
     monkeypatch.setattr(service, '_call_model', call)
     r = release().model_copy(update={'id': 'ha:update.private_app:5.3.0', 'source_url': 'https://github.com/public/repo'})
-    result = await classify_release(r, app(), Settings(classification_provider='gemini', second_opinion=True), gemini_key='not-used')
+    result = await classify_release(r, app(), Settings(label_rewrites=True, classification_provider='gemini', second_opinion=True), gemini_key='not-used')
     assert call.await_count == 1 and call.call_args.args[0] == 'local'
     assert result.classification['provider'] == 'local'
     assert 'local-source' in result.classification['provider_errors'][0]
@@ -200,9 +200,9 @@ async def test_unknown_classification_can_retry_after_endpoint_recovers(monkeypa
     from ripe.intelligence import service
     call = AsyncMock(side_effect=[LLMUnavailable('Local model HTTP 503'), labels()])
     monkeypatch.setattr(service, '_call_model', call)
-    first = await classify_release(release(), app(), Settings())
+    first = await classify_release(release(), app(), Settings(label_rewrites=True))
     assert first.classification['status'] == 'unknown'
-    second = await classify_release(first, app(), Settings())
+    second = await classify_release(first, app(), Settings(label_rewrites=True))
     assert second.classification['status'] == 'ok' and call.await_count == 2
 
 
@@ -214,7 +214,7 @@ async def test_unconfigured_gemini_is_skipped_without_call_records(monkeypatch):
         providers.append(provider)
         return labels()
     monkeypatch.setattr(service, '_call_model', fake)
-    for settings in (Settings(second_opinion=True), Settings(classification_provider='gemini')):
+    for settings in (Settings(label_rewrites=True, second_opinion=True), Settings(label_rewrites=True, classification_provider='gemini')):
         providers.clear()
         logs = []
         result = await classify_release(release(), app(), settings, log_call=logs.append)
@@ -239,7 +239,7 @@ async def test_local_call_uses_small_context_keep_alive_and_schema(monkeypatch):
             sent.update(json)
             return Response()
     monkeypatch.setattr(service.httpx, 'AsyncClient', Client)
-    settings = Settings(ollama_url='http://10.0.0.5:11434', local_context=16384, local_keep_alive='0')
+    settings = Settings(label_rewrites=True, ollama_url='http://10.0.0.5:11434', local_context=16384, local_keep_alive='0')
     await classify_release(release(), app(), settings)
     assert sent['options']['num_ctx'] == 16384 and sent['keep_alive'] == '0'
     assert isinstance(sent['format'], dict) and sent['format']['additionalProperties'] is False
@@ -247,11 +247,33 @@ async def test_local_call_uses_small_context_keep_alive_and_schema(monkeypatch):
 
 def test_num_ctx_stays_at_the_setting_and_doubles_only_when_needed():
     from ripe.intelligence.service import local_num_ctx
-    settings = Settings(local_context=8192, local_max_output=4096)
+    settings = Settings(label_rewrites=True, local_context=8192, local_max_output=4096)
     assert local_num_ctx('p' * 900, 'x' * 6000, settings) == 8192
     assert local_num_ctx('p' * 900, 'é' * 6000, settings) == 16384   # dense non-Latin text
     assert local_num_ctx('p', 'x' * 400_000, settings) == 32768        # capped
-    assert local_num_ctx('p', 'x', Settings(local_context=65536)) == 65536
+    assert local_num_ctx('p', 'x', Settings(label_rewrites=True, local_context=65536)) == 65536
+
+
+@pytest.mark.asyncio
+async def test_compact_labels_are_the_default_and_show_the_original_line(monkeypatch):
+    from ripe.intelligence import service
+    answer = json.dumps({'items': [{'id': 1, 'category': 'breaking'}, {'id': 2, 'category': 'breaking'},
+                                   {'id': 3, 'category': 'skip'}, {'id': 4, 'category': 'fix'}]})
+    call = AsyncMock(return_value=answer)
+    monkeypatch.setattr(service, '_call_model', call)
+    logs = []
+    result = (await classify_release(release(), app(), Settings(), log_call=logs.append)).classification
+    assert logs[0]['prompt_version'] == 'label-compact-v1'
+    assert call.call_args.args[6]['$defs']['CompactLabel']['required'] == ['id', 'category']
+    assert [b['description'] for b in result['breaking']] == NOTES.split('\n')[:2]  # the line itself, no rewrite
+    assert result['tags'] == ['breaking', 'bugfix']
+
+
+def test_very_long_notes_send_risky_lines_and_a_capped_number_of_others():
+    from ripe.intelligence.service import MAX_MODEL_ITEMS, model_items
+    notes = '\n'.join(f'* Fixed issue number {n} in the importer' for n in range(400)) + '\n### Breaking changes\n* The API path moved to v2'
+    chosen = model_items(segment(notes))
+    assert len(chosen) == MAX_MODEL_ITEMS and chosen[-1].text == 'The API path moved to v2'
 
 
 # --- applicability --------------------------------------------------------------------------------
@@ -266,8 +288,8 @@ async def test_romm_removal_applies_and_cors_does_not_in_one_call(monkeypatch):
     call = AsyncMock(side_effect=[labels(), answer])
     monkeypatch.setattr(service, '_call_model', call)
     logs = []
-    classified = await classify_release(release(), app(), Settings(), log_call=logs.append)
-    analyzed = await analyze_applicability(classified, app(), Settings(), log_call=logs.append)
+    classified = await classify_release(release(), app(), Settings(label_rewrites=True), log_call=logs.append)
+    analyzed = await analyze_applicability(classified, app(), Settings(label_rewrites=True), log_call=logs.append)
     assert [a['status'] for a in analyzed.applicability] == ['applies', 'does_not_apply']
     assert all(a['verified'] and a['evidence'] in NOTES for a in analyzed.applicability)
     assert logs[1]['prompt_version'] == 'applicability-v2' and call.call_args_list[1].args[0] == 'local'
@@ -282,7 +304,7 @@ async def test_applicability_batches_all_releases_of_an_app_into_one_call(monkey
     call = AsyncMock(return_value=json.dumps({'items': [{'id': 1, 'status': 'applies', 'reason': 'x', 'profile_evidence': ''},
                                                         {'id': 2, 'status': 'applies', 'reason': 'y', 'profile_evidence': ''}]}))
     monkeypatch.setattr(service, '_call_model', call)
-    result = await analyze_app_applicability(app(), [first, second], Settings())
+    result = await analyze_app_applicability(app(), [first, second], Settings(label_rewrites=True))
     assert call.await_count == 1
     assert result[first.id][0]['kind'] == 'breaking' and result[second.id][0]['kind'] == 'security'
 
@@ -305,7 +327,7 @@ async def test_missing_local_model_is_conservative(monkeypatch):
     import httpx
     monkeypatch.setattr(service, '_call_model', AsyncMock(side_effect=httpx.ConnectError('offline')))
     r = release().model_copy(update={'classification': {'status': 'ok', 'breaking': [{'description': 'a', 'evidence': 'A'}]}})
-    analyzed = await analyze_applicability(r, app(), Settings())
+    analyzed = await analyze_applicability(r, app(), Settings(label_rewrites=True))
     assert analyzed.applicability == [{'kind': 'breaking', 'index': 0, 'status': 'applies', 'reason': '', 'evidence': '',
                                        'profile_evidence': '', 'verified': False}]
 

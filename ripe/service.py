@@ -65,6 +65,12 @@ class Coordinator:
         self.real_store = Store(runtime.config_dir / 'ripe.sqlite3', runtime.secret_values())
         if self.real_store.get('settings') is None:
             self.real_store.save_settings(runtime.initial_settings())
+        elif not self.real_store.get('migrated:rollback-window-1'):
+            # 3 was the old default and was not editable in the UI: move existing installs to the new default of 1.
+            current = self.real_store.settings(runtime.initial_settings())
+            if current.rollback_window == 3:
+                self.real_store.save_settings(current.model_copy(update={'rollback_window': 1}))
+        self.real_store.set('migrated:rollback-window-1', True)
         self.demo_store: Store | None = None
         self.demo = False
         self.store = self.real_store
@@ -446,18 +452,23 @@ class Coordinator:
                 budget = settings.analysis_minutes * 60
                 over_budget = lambda: time.monotonic() - started_analysis > budget
                 backlog = 0
-                self.store.set('analysis_progress', {'done': 0, 'total': len(queue)})
-                self.progress.begin_analysis(len(queue), skipped)
+                # Rollback notes are background work: not counted in progress or the estimate, and only done with time left.
+                pending_count = sum(1 for item in queue if item[0][:2] != ROLLBACK_PRIORITY)
+                self.store.set('analysis_progress', {'done': 0, 'total': pending_count})
+                self.progress.begin_analysis(pending_count, skipped, background=len(queue) - pending_count, budget_seconds=budget)
                 # Phase 1: label releases. Public labels are shared by every app on the same upstream.
-                for done, (_, _, app, release, generation) in enumerate(queue):
+                done = 0
+                for index, (rank, _, app, release, generation) in enumerate(queue):
+                    background = rank[:2] == ROLLBACK_PRIORITY
                     if over_budget():
                         # Time is up: the rest stays queued and continues after a short cooldown.
-                        backlog = len(queue) - done
+                        backlog = len(queue) - index
                         break
                     if self.store.get('generation:' + app.id, 0) != generation:
-                        self.progress.release_done(app.name)
+                        if not background:
+                            self.progress.release_done(app.name)
                         continue
-                    self.progress.working_on(app.name)
+                    self.progress.working_on(f'{app.name} (rollback notes)' if background else app.name)
                     started, called = time.monotonic(), False
                     key = classification_key(release, app, settings)
                     cached = self.store.get('classification:' + key)
@@ -472,11 +483,15 @@ class Coordinator:
                             called = True
                             release = await classify_release(release, app, settings, gemini_key=self.runtime.gemini_key,log_call=self.store.log_llm)
                         self.store.set('classification:' + key, {'classification':release.classification,'classification_key':release.classification_key, 'model_disagreement':release.model_disagreement})
-                    self.progress.release_done(app.name, time.monotonic() - started if called else None)
+                    if background:
+                        self.progress.background_done()
+                    else:
+                        done += 1
+                        self.progress.release_done(app.name, time.monotonic() - started if called else None)
                     if self.store.get('generation:' + app.id, 0) != generation:
                         continue
                     self.store.save_release(release)
-                    self.store.set('analysis_progress', {'done': done + 1, 'total': len(queue)})
+                    self.store.set('analysis_progress', {'done': done, 'total': pending_count})
                 self.store.set('analysis_progress', None)
                 # Phase 2: one local applicability call per app over all its pending risk items.
                 self.progress.begin_summaries()

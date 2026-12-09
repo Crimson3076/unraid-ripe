@@ -1,5 +1,6 @@
 """In-memory progress of one update check; read by /api/poll/status, never persisted or polled from the database."""
 from __future__ import annotations
+import time
 from collections import deque
 from .models import utcnow
 
@@ -25,6 +26,8 @@ class PollProgress:
         self.errors: list[dict] = []
         self.durations: deque[float] = deque(maxlen=ETA_WINDOW)
         self.calls = 0
+        self.background = {'done': 0, 'total': 0}
+        self.budget_ends: float | None = None
 
     def start(self):
         self.reset()
@@ -54,9 +57,25 @@ class PollProgress:
         self.current = ''
 
     # Analysing
-    def begin_analysis(self, total: int, skipped: int = 0):
+    def begin_analysis(self, total: int, skipped: int = 0, background: int = 0, budget_seconds: float | None = None):
         self.phase = 'analysing'
         self.releases = {'done': 0, 'total': total, 'skipped': skipped}
+        self.background = {'done': 0, 'total': background}
+        self.budget_ends = time.monotonic() + budget_seconds if budget_seconds else None
+
+    def background_done(self):
+        self.background['done'] = min(self.background['done'] + 1, self.background['total'])
+
+    def _estimate(self) -> int | None:
+        if not self.running or self.phase != 'analysing' or self.calls < ETA_MIN_CALLS or not self.durations:
+            return None
+        remaining = self.releases['total'] - self.releases['done']
+        return max(0, round(sum(self.durations) / len(self.durations) * remaining))
+
+    def continues_later(self) -> bool:
+        """The pending work will not fit in this check's model time; it continues in later runs."""
+        estimate = self._estimate()
+        return bool(estimate is not None and self.budget_ends is not None and estimate > self.budget_ends - time.monotonic())
 
     def release_done(self, name: str = '', seconds: float | None = None):
         """Count one queued release; seconds is given only when a model call was made."""
@@ -80,13 +99,15 @@ class PollProgress:
         self.last_error = error
 
     def eta_seconds(self) -> int | None:
-        if not self.running or self.phase != 'analysing' or self.calls < ETA_MIN_CALLS or not self.durations:
-            return None
-        remaining = self.releases['total'] - self.releases['done']
-        return max(0, round(sum(self.durations) / len(self.durations) * remaining))
+        """Time left in this run: the estimate, but never past this check's model-time budget."""
+        estimate = self._estimate()
+        if estimate is None or self.budget_ends is None:
+            return estimate
+        return max(0, min(estimate, round(self.budget_ends - time.monotonic())))
 
     def snapshot(self) -> dict:
         return {'running': self.running, 'phase': self.phase, 'started_at': self.started_at,
                 'finished_at': self.finished_at, 'sources': dict(self.sources), 'releases': dict(self.releases),
-                'current': self.current, 'eta_seconds': self.eta_seconds(), 'last_error': self.last_error,
+                'current': self.current, 'eta_seconds': self.eta_seconds(), 'continues_later': self.continues_later(),
+                'background': dict(self.background), 'last_error': self.last_error,
                 'errors': list(self.errors)}
