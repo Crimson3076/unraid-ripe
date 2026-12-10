@@ -75,7 +75,7 @@ class Settings(BaseModel):
     analysis_cap: int = Field(default=15, ge=1, le=500)
     # Model time per check; anything left continues after a short cooldown.
     analysis_minutes: int = Field(default=20, ge=1, le=1440)
-    rollback_window: int = Field(default=3, ge=0, le=10)
+    rollback_window: int = Field(default=1, ge=0, le=10)
     digest_weekday: int = Field(default=0, ge=0, le=6)
     digest_time: str = "09:00"
     notification_script: str = ""
@@ -87,6 +87,8 @@ class Settings(BaseModel):
     local_model: str = "qwen3:8b"
     # Kept small so Ripe can share a GPU with other always-loaded models.
     local_context: int = Field(default=8192, ge=2048, le=131072)
+    # A short plain-English rewrite per line reads nicer but roughly triples model output time.
+    label_rewrites: bool = False
     local_max_output: int = Field(default=4096, ge=512, le=32768)
     # How long Ollama keeps Ripe's model loaded after a call ("0" unloads at once).
     local_keep_alive: str = Field(default="1m", pattern=r"^(?:-1|0|\d{1,4}[smh]?)$")

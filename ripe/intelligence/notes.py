@@ -29,10 +29,20 @@ _ATTRIBUTION = re.compile(
     r"(?:\s+(?:by|from)\s+@[\w.-]+(?:\[bot\])?(?:\s*(?:,|and)\s*@[\w.-]+)*)?"
     r"(?:\s+in\s+(?:https?://\S+|#\d+))?"
     r"(?:\s*\((?:#\d+|\[#\d+\]\([^)]*\)|[0-9a-f]{7,40})\))?\s*$", re.I)
+# "**deps**: …", "deps(dev): …", "(deps) …": a dependency-scoped changelog line, whatever the verb.
+_DEP_SCOPE = re.compile(r"^\W{0,4}(?:\*\*|__)?\s*(?:deps|deps-dev|dev-deps|dependencies|dependency updates?)\s*(?:\*\*|__)?\s*[:)\]]", re.I)
+_SCOPE_PREFIX = re.compile(r"^(?:\*\*|__)[^*_]{1,30}(?:\*\*|__)\s*:\s*")
+_RENOVATE_SECURITY = re.compile(r"\[security\]", re.I)
+# Unraid OS notes list base packages as "openssh: version 10.2p1 (CVE-…)".
+_PACKAGE_VERSION = re.compile(r"^[\w.+-]{2,40}:\s+version\s+\S+", re.I)
+_LINK_TEXT = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_URL = re.compile(r"https?://\S+")
 _BOT = re.compile(
     r"^(?:build|chore|fix)\((?:deps|deps-dev|dependencies)[^)]*\)\s*:|"
-    r"^(?:Bump|Update|Upgrade)\s+[\w@./-]+\s+(?:from\s+\S+\s+)?to\s+\S+|"
+    r"^Bump\s+[\w@./-]+(?:\s|$)|"
+    r"^(?:Update|Upgrade)\s+[\w@./-]+\s+(?:from\s+\S+\s+)?to\s+v?\d\S*|"
     r"^Update (?:dependency|module|docker tag|image)\b|"
+    r"^Update\s+\S+\s+(?:docker\s+)?(?:digest|docker tag)\b|"
     r"^Lock file maintenance\b|\b(?:dependabot|renovate)(?:\[bot\])?\b",
     re.I)
 _HOUSEKEEPING = re.compile(r"^(?:ci|test|tests|style|refactor|chore\(ci\)|chore\(release\)|release)(?:\([^)]*\))?!?\s*:", re.I)
@@ -70,8 +80,10 @@ def _clean(line: str) -> str:
 
 
 def _auto_category(text: str, section: str) -> str | None:
-    if _BOT.search(text):
-        return 'under_the_hood'
+    bare = _SCOPE_PREFIX.sub('', text)
+    if _DEP_SCOPE.match(text) or _BOT.search(bare) or _PACKAGE_VERSION.match(text):
+        # Renovate marks dependency updates that close an advisory with "[security]".
+        return 'security' if _RENOVATE_SECURITY.search(text) else 'under_the_hood'
     if _HOUSEKEEPING.match(text):
         return 'skip'
     if _DOCS.match(text) or re.fullmatch(r"\s*(?:docs?|documentation)\s*", section, re.I):
@@ -81,6 +93,25 @@ def _auto_category(text: str, section: str) -> str | None:
     return None
 
 
+def _join_wrapped(lines: list[str]) -> list[str]:
+    """A bullet wrapped onto indented following lines (often just its "([#123](…))" PR link) is one line.
+    Joined with a single space: evidence checks compare text with whitespace collapsed, so it still matches."""
+    out: list[str] = []
+    fenced = False
+    for line in lines:
+        if _FENCE.match(line):
+            fenced = not fenced
+            out.append(line)
+            continue
+        wrapped = (not fenced and out and line[:1] in (' ', '\t') and line.strip() and not _BULLET.match(line)
+                   and not _HEADING.match(line) and _BULLET.match(out[-1]))
+        if wrapped:
+            out[-1] = out[-1].rstrip() + ' ' + line.strip()
+        else:
+            out.append(line)
+    return out
+
+
 def segment(notes: str) -> list[Item]:
     """Split notes into labelled-later items. Order follows the notes; ids are 1-based and stable for the text."""
     items: list[Item] = []
@@ -88,7 +119,7 @@ def segment(notes: str) -> list[Item]:
     section = ''
     skipping = False
     fenced = False
-    for raw in (notes or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+    for raw in _join_wrapped((notes or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')):
         if _FENCE.match(raw):
             fenced = not fenced
             continue
@@ -105,7 +136,8 @@ def segment(notes: str) -> list[Item]:
         if skipping or _NOISE.search(raw):
             continue
         text = _clean(raw)
-        words = len(re.findall(r"[A-Za-z0-9]{2,}", text))
+        # Count words a reader sees: link targets and bare URLs do not make a line meaningful.
+        words = len(re.findall(r"[A-Za-z]{2,}", _URL.sub('', _LINK_TEXT.sub(r'\1', text))))
         if words < (2 if is_bullet else 3):
             continue
         key = ' '.join(text.casefold().split())

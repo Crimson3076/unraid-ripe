@@ -17,6 +17,7 @@ class Store:
         self.path = path
         self.secrets = secrets or []
         self.lock = threading.RLock()
+        self._version_index: dict[str, dict[str, str]] = {}
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
@@ -74,18 +75,36 @@ class Store:
             rows = self.db.execute('SELECT data FROM releases WHERE app_id=?', (app_id,)).fetchall()
         return [Release.model_validate_json(row[0]) for row in rows]
 
-    def save_release(self, release: Release):
-        data = redact(release.model_dump(mode='json'), self.secrets)
+    def _versions(self, app_id: str) -> dict[str, str]:
+        """id -> version for one app's releases, kept in memory so saving a release does not re-read and re-parse
+        every other release of the app (quadratic for apps with long histories, e.g. Jackett)."""
+        cached = self._version_index.get(app_id)
+        if cached is None:
+            rows = self.db.execute("SELECT id, json_extract(data, '$.version') FROM releases WHERE app_id=?", (app_id,)).fetchall()
+            cached = self._version_index[app_id] = {ident: str(version or '') for ident, version in rows}
+        return cached
+
+    def delete_releases(self, app_id: str):
         with self.lock, self.db:
-            rows = self.db.execute('SELECT id,data FROM releases WHERE app_id=?', (release.app_id,)).fetchall()
+            self.db.execute('DELETE FROM releases WHERE app_id=?', (app_id,))
+            self._version_index.pop(app_id, None)
+
+    def save_release(self, release: Release):
+        data = json.dumps(redact(release.model_dump(mode='json'), self.secrets))
+        with self.lock, self.db:
+            stored = self.db.execute('SELECT data FROM releases WHERE app_id=? AND id=?', (release.app_id, release.id)).fetchone()
+            if stored and stored[0] == data:
+                return  # unchanged since the last check: no write
+            versions = self._versions(release.app_id)
             rank = lambda ident: 2 if ident.startswith(('github:', 'unraid:')) else 1
-            for ident, stored in rows:
-                old = Release.model_validate_json(stored)
-                if ident != release.id and compare_versions(old.version, release.version) == 0:
+            for ident, version in list(versions.items()):
+                if ident != release.id and compare_versions(version, release.version) == 0:
                     if rank(ident) > rank(release.id):
                         return  # Retain dated public notes over an HA fallback.
                     self.db.execute('DELETE FROM releases WHERE app_id=? AND id=?', (release.app_id, ident))
-            self.db.execute('INSERT OR REPLACE INTO releases(id,app_id,data) VALUES(?,?,?)', (release.id, release.app_id, json.dumps(data)))
+                    versions.pop(ident, None)
+            self.db.execute('INSERT OR REPLACE INTO releases(id,app_id,data) VALUES(?,?,?)', (release.id, release.app_id, data))
+            versions[release.id] = release.version
 
     def log_llm(self, data: dict):
         self._log('llm_calls', data)
@@ -135,8 +154,9 @@ class Store:
                 rows = self.db.execute(f'SELECT id,created_at,data FROM {table} ORDER BY id DESC LIMIT ?', (min(limit, 500),)).fetchall()
             return [dict(json.loads(d), id=i, created_at=t) for i,t,d in rows]
         llm, errors = read('llm_calls'), self.current_errors()
+        # Only two fields are needed; reading them in SQLite avoids decoding every stored release.
         with self.lock:
-            records = [json.loads(row[0]) for row in self.db.execute('SELECT data FROM releases')]
-        compared = [r for r in records if len((r.get('classification') or {}).get('provenance', [])) > 1]
-        disagreement_rate = sum(bool(r.get('model_disagreement')) for r in compared) / len(compared) if compared else 0.0
+            compared = self.db.execute("""SELECT json_extract(data, '$.model_disagreement') FROM releases
+                WHERE json_array_length(json_extract(data, '$.classification.provenance')) > 1""").fetchall()
+        disagreement_rate = sum(bool(row[0]) for row in compared) / len(compared) if compared else 0.0
         return {'llm': llm, 'errors': errors, 'disagreement_rate': disagreement_rate, 'compared_releases': len(compared)}

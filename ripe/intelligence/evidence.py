@@ -31,6 +31,18 @@ class LabelBatch(Strict):
     items: list[LabelItem]
 
 
+class CompactLabel(Strict):
+    """Faster form: the shown text is the original line, so the model writes only the category."""
+    id: int
+    category: Category
+    severity: Severity = 'none'
+    notable: bool = False
+
+
+class CompactBatch(Strict):
+    items: list[CompactLabel]
+
+
 class AppliesItem(Strict):
     id: int = Field(ge=0)
     status: Literal['applies', 'might_apply', 'does_not_apply']
@@ -50,7 +62,7 @@ def has_evidence(quote: str, source: str) -> bool:
     return bool(normalise(quote)) and normalise(quote) in normalise(source)
 
 
-def verify_labels(batch: LabelBatch, allowed: set[int]) -> tuple[dict[int, dict], list[str]]:
+def verify_labels(batch: LabelBatch | CompactBatch, allowed: set[int]) -> tuple[dict[int, dict], list[str]]:
     """Keep the first label per known id. Unknown ids and repeats are dropped and reported."""
     labels: dict[int, dict] = {}
     dropped: list[str] = []
@@ -60,7 +72,7 @@ def verify_labels(batch: LabelBatch, allowed: set[int]) -> tuple[dict[int, dict]
         elif item.id in labels:
             dropped.append(f'duplicate_id:{item.id}')
         else:
-            labels[item.id] = item.model_dump()
+            labels[item.id] = {'text': '', **item.model_dump()}
     dropped += [f'missing_id:{i}' for i in sorted(allowed - set(labels))]
     return labels, dropped
 

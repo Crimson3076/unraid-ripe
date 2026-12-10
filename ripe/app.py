@@ -246,8 +246,7 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         manager.store.set('mapping:'+app_id,{'upstream_repo':record.upstream_repo})
         manager.store.save_app(record)
         # A changed mapping must not keep claiming risks from the old project.
-        with manager.store.lock,manager.store.db:
-            manager.store.db.execute('DELETE FROM releases WHERE app_id=?',(app_id,))
+        manager.store.delete_releases(app_id)
         manager.request_poll()
         return {'upstream_repo':record.upstream_repo}
 

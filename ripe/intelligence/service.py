@@ -16,14 +16,18 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 from ripe.models import AppRecord, Release, Settings
-from .evidence import (PRIORITY, RISK, TAG_FOR, AppliesBatch, LabelBatch, conservative_applicability,
+from .evidence import (PRIORITY, RISK, TAG_FOR, AppliesBatch, CompactBatch, LabelBatch, conservative_applicability,
                        keyword_warnings, verify_applicability, verify_labels)
 from .notes import Item, batches, segment
 from .privacy import local_model_url, profile_text, redact_text, sanitize_profile, sanitize_value
 
 PROMPT_VERSION = 'label-v1'
+COMPACT_PROMPT_VERSION = 'label-compact-v1'
 APPLICABILITY_PROMPT_VERSION = 'applicability-v2'
-PROMPTS = (PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION)
+PROMPTS = (PROMPT_VERSION, COMPACT_PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION)
+# Very long notes (Unraid OS docs, monthly Home Assistant releases): risky lines always go to the model,
+# ordinary lines beyond this many are left unlabelled rather than costing many extra batches.
+MAX_MODEL_ITEMS = 120
 MAX_NOTES = 500_000
 APPLICABILITY_BATCH = 40
 CTX_MARGIN = 1024
@@ -50,10 +54,28 @@ def prompt_digest(name: str = APPLICABILITY_PROMPT_VERSION) -> str:
     return hashlib.sha256(_prompt(name).encode()).hexdigest()
 
 
+def label_prompt(settings: Settings) -> str:
+    return PROMPT_VERSION if settings.label_rewrites else COMPACT_PROMPT_VERSION
+
+
+def model_items(items: list[Item]) -> list[Item]:
+    """Lines the model labels: every risky or unruled line, capped for very long notes (risky lines first)."""
+    candidates = [i for i in items if i.auto is None]
+    if len(candidates) <= MAX_MODEL_ITEMS:
+        return candidates
+    keep = {i.id for i in candidates if i.risky}
+    for item in candidates:
+        if len(keep) >= MAX_MODEL_ITEMS:
+            break
+        keep.add(item.id)
+    return [i for i in candidates if i.id in keep]
+
+
 def classification_key(release: Release, app: AppRecord, settings: Settings) -> str:
     """Only public labelling inputs; never invalidated by a profile edit."""
-    values = [app.upstream_repo or app.name, release.version, release.notes, PROMPT_VERSION,
-              _prompt(PROMPT_VERSION), settings.ollama_url,
+    prompt = label_prompt(settings)
+    values = [app.upstream_repo or app.name, release.version, release.notes, prompt,
+              _prompt(prompt), settings.ollama_url,
               settings.classification_provider, settings.local_model, settings.gemini_model,
               str(settings.second_opinion), str(release.id.startswith(('github:', 'unraid:')))]
     return hashlib.sha256('\0'.join(values).encode()).hexdigest()
@@ -184,14 +206,15 @@ async def _label_with(provider: str, items: list[Item], app: AppRecord, release:
     name = redact_text((app.upstream_repo or app.name).rsplit('/', 1)[-1], private=True)
     labels: dict[int, dict] = {}
     failed = 0
-    groups = batches([i for i in items if i.auto is None])
+    groups = batches(model_items(items))
+    prompt, schema = (PROMPT_VERSION, LabelBatch) if settings.label_rewrites else (COMPACT_PROMPT_VERSION, CompactBatch)
     for index, group in enumerate(groups):
         # Only public release text, the public app name and version: the same allowlist for both providers.
         payload = {'app': name, 'version': redact_text(release.version, private=True),
                    'items': [{'id': i.id, 'section': redact_text(i.section, private=True),
                               'text': redact_text(i.text, private=True)} for i in group]}
         try:
-            part, _ = await _structured(provider, model, PROMPT_VERSION, payload, LabelBatch, settings, gemini_key,
+            part, _ = await _structured(provider, model, prompt, payload, schema, settings, gemini_key,
                                         log_call, release.id, index,
                                         lambda parsed, ids={i.id for i in group}: verify_labels(parsed, ids))
             labels.update(part)
@@ -303,7 +326,7 @@ async def classify_release(release: Release, app: AppRecord, settings: Settings,
     if not any(i.auto is None for i in items):
         # Nothing needs judgement (empty, all dependency bumps, all CI noise): no model call at all.
         result = build_classification(items, {})
-        result.update(provider='rules', model='none', prompt_version=PROMPT_VERSION, provenance=[], provider_errors=[])
+        result.update(provider='rules', model='none', prompt_version=label_prompt(settings), provenance=[], provider_errors=[])
         return release.model_copy(update={'classification': result, 'classification_key': cache_key,
                                           'model_disagreement': False})
     answers: list[tuple[str, str, dict[int, dict], int]] = []
@@ -332,7 +355,7 @@ async def classify_release(release: Release, app: AppRecord, settings: Settings,
     failed = sum(a[3] for a in answers)
     if failed:
         failures.append(f'{failed} batch(es) returned invalid output; those lines are unlabelled')
-    result.update(provider=answers[0][0], model=answers[0][1], prompt_version=PROMPT_VERSION,
+    result.update(provider=answers[0][0], model=answers[0][1], prompt_version=label_prompt(settings),
                   provenance=provenance, provider_errors=failures, item_count=len(items))
     return release.model_copy(update={'classification': result, 'classification_key': cache_key,
                                       'model_disagreement': disagreement})
