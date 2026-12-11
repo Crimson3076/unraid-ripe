@@ -202,15 +202,31 @@ def _is_ripe(release: Release, pending: list[Release], all_releases: list[Releas
 ESTIMATE_TOLERANCE = timedelta(hours=12)
 
 
+def _image_tag(app: AppRecord) -> str | None:
+    name = (app.image or '').rsplit('/', 1)[-1]
+    return name.split(':', 1)[1].split('@', 1)[0] if ':' in name else None
+
+
 def estimate_installed(app: AppRecord, releases: list[Release]) -> str | None:
-    """For an image on a rolling tag: the newest stable release published by the time the image was built
-    (plus a little slack, since release images are usually built shortly after the release is published)."""
-    if parse_version(app.installed_version) is not None or app.latest_only or app.image_created_at is None \
-            or app.detected.get("local_build"):
+    """For an image on a rolling tag (:latest, :main) or a floating one (:1, :16, :7-alpine): the newest stable
+    release published by the time the image was built (plus a little slack, since release images are usually
+    built shortly after the release is published). A floating tag only matches releases in its own line."""
+    if app.latest_only or app.image_created_at is None or app.detected.get("local_build"):
         return None
+    prefix: tuple[int, ...] = ()
+    if parse_version(app.installed_version) is not None:
+        parts = version_parts(app.installed_version)
+        tag = _image_tag(app)
+        # Only a short version that *is* the image tag floats; HA and Unraid versions are exact.
+        if app.source != "docker" or not parts or len(parts) >= 3 or tag is None or version_parts(tag) != parts:
+            return None
+        if not any((p := version_parts(r.version)) and len(p) > len(parts) and p[:len(parts)] == parts for r in releases):
+            return None
+        prefix = parts
     cutoff = _aware(app.image_created_at) + ESTIMATE_TOLERANCE
     out = [r for r in releases if (v := parse_version(r.version)) is not None and not v.is_prerelease
-           and not r.prerelease and r.published_at is not None and _aware(r.published_at) <= cutoff]
+           and not r.prerelease and r.published_at is not None and _aware(r.published_at) <= cutoff
+           and (version_parts(r.version) or ())[:len(prefix)] == prefix]
     return max(out, key=lambda r: parse_version(r.version)).version if out else None
 
 
@@ -220,9 +236,10 @@ def build_view(app: AppRecord, releases: list[Release], settings: Settings,
     if estimate:
         view = _build_view(app.model_copy(update={"installed_version": estimate}), releases, settings, now)
         view.app, view.installed_estimate = app, estimate
-        tag = (app.image or '').rsplit(':', 1)[-1] if ':' in (app.image or '').rsplit('/', 1)[-1] else 'latest'
+        tag = _image_tag(app) or 'latest'
         built = _aware(app.image_created_at).date().isoformat()
-        note = f"Installed version estimated as {estimate} from the image date ({built}, rolling :{tag} tag)."
+        kind = "floating" if parse_version(app.installed_version) is not None else "rolling"
+        note = f"Installed version estimated as {estimate} from the image date ({built}, {kind} :{tag} tag)."
         view.reason = f"{note} {view.reason}".strip()
     else:
         view = _build_view(app, releases, settings, now)

@@ -403,3 +403,17 @@ def test_no_estimate_for_versioned_latest_only_or_undated_images():
     assert build_view(app(None), releases, Settings(), NOW).installed_estimate is None
     older = build_view(app(None, image_created_at=NOW - timedelta(days=90)), releases, Settings(), NOW)
     assert older.installed_estimate is None and older.status == 'unknown'
+
+
+def test_floating_major_tag_estimates_within_its_own_line():
+    # wollomatic/socket-proxy:1 reported "installed 1 -> update to 1.14.0" although :1 already tracks 1.x.
+    floating = app('1', image='wollomatic/socket-proxy:1', image_created_at=NOW - timedelta(days=5), latest_version='2.0.0')
+    releases = [release('1.13.0', 30), release('1.14.0', 8), release('2.0.0', 4)]
+    v = build_view(floating, releases, Settings(), NOW)
+    assert v.installed_estimate == '1.14.0' and [r.version for r in v.pending] == ['2.0.0']
+    assert 'floating :1 tag' in v.reason
+    # Exact versions, HA versions and tags that are not the version are never treated as floating.
+    assert build_view(app('18.2', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    ha = app('1.14', image='x:1.14', image_created_at=NOW).model_copy(update={'source': 'home_assistant'})
+    assert build_view(ha, releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app('16', image='postgres:16', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None  # no 16.x upstream

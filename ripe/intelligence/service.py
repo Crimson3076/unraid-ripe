@@ -298,7 +298,7 @@ def _unknown(reason: str, items: list[Item] | None = None) -> dict:
     return {'status': 'unknown', 'items': rows, 'summary': '', 'summary_evidence': '', 'tags': [],
             'tag_evidence': {}, 'security': [], 'breaking': [], 'migration': [], 'big_features': [],
             'keyword_hits_addressed': [], 'keyword_warnings': [], 'confidence': 'low', 'error': reason,
-            'prompt_version': PROMPT_VERSION, 'provenance': []}
+            'provenance': []}
 
 
 async def classify_release(release: Release, app: AppRecord, settings: Settings, *,

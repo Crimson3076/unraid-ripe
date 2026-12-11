@@ -84,6 +84,12 @@ class Store:
             cached = self._version_index[app_id] = {ident: str(version or '') for ident, version in rows}
         return cached
 
+    def delete_app(self, app_id: str):
+        with self.lock, self.db:
+            self.db.execute('DELETE FROM apps WHERE id=?', (app_id,))
+            self.db.execute('DELETE FROM releases WHERE app_id=?', (app_id,))
+            self._version_index.pop(app_id, None)
+
     def delete_releases(self, app_id: str):
         with self.lock, self.db:
             self.db.execute('DELETE FROM releases WHERE app_id=?', (app_id,))

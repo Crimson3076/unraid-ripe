@@ -15,7 +15,12 @@ _TAG_NAME = re.compile(r"^[A-Za-z][\w.-]*@(?=v?\d)")
 # Image build suffixes after the version: -r0-ls237, -python3.13-alpine3.23, -bookworm-slim.
 # Pre-release markers (-rc1, -beta.2) are deliberately not listed.
 _LINUXSERVER = re.compile(r"(?:[-_](?:r\d+|ls\d+|linuxserver\d+|python\d+(?:\.\d+)*|alpine(?:\d+(?:\.\d+)*)?"
-                          r"|debian\d*|ubuntu[\d.]*|bookworm|bullseye|buster|trixie|jammy|noble|focal|slim))+$", re.I)
+                          r"|debian\d*|ubuntu[\d.]*|bookworm|bullseye|buster|trixie|jammy|noble|focal|slim"
+                          # hardware and packaging variants: 2.6.2-intel, 0.8.3-cpu, 0.33.0-aio.1, 0.2.1-unraid.1
+                          r"|intel|cpu|gpu|cuda[\d.]*|rocm[\d.]*|nvidia|openvino|vaapi|amd64|arm64|full|lite|minimal"
+                          r"|unraid(?:\.\d+)?|aio(?:\.\d+)?))+$", re.I)
+# A trailing commit hash after a version or date: 2026.9.7-3e454637f (SearXNG).
+_COMMIT = re.compile(r"[-+_.](?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}$", re.I)
 _PACKAGING = re.compile(r"(?:ubu\d+|[-_]r\d+)$", re.I)
 _DATE = re.compile(r"^(?:RELEASE[.-])?(\d{4})[-.](\d{2})[-.](\d{2})(?:[Tt](\d{2})[-:](\d{2})[-:](\d{2})[Zz]?)?$")
 
@@ -25,6 +30,7 @@ def normalize_version(value: str | None) -> str | None:
     if not value:
         return None
     text = _PREFIX.sub("", _TAG_NAME.sub("", value.strip()))
+    text = _COMMIT.sub("", text)
     match = _LINUXSERVER.search(text)
     # A lone -rN is a real upstream post-release (1.0-r1 < 1.0-r2); strip it only beside other build markers.
     if match and not re.fullmatch(r"[-_]r\d+", match.group(), re.I):

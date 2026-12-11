@@ -388,3 +388,58 @@ async def test_poll_that_cannot_run_clears_the_polling_flag(tmp_path):
         assert manager.polling is False
     finally:
         manager.close()
+
+
+def test_removed_containers_are_forgotten_after_a_week_but_not_while_their_source_fails(tmp_path):
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        gone=AppRecord(id='docker:old',name='old',source='docker',detected={'missing_since':(utcnow()-timedelta(days=8)).isoformat()})
+        recent=AppRecord(id='docker:recent',name='recent',source='docker')
+        manager.store.save_app(gone); manager.store.save_app(recent)
+        manager.store.save_release(Release(id='github:o/old:1',app_id='docker:old',version='1.0.0',notes='n'))
+        manager.record_collection([],[{'source':'docker','message':'socket down'}])
+        assert manager.store.app('docker:old') is not None  # Docker failing: keep everything
+        manager.record_collection([],[])
+        assert manager.store.app('docker:old') is None and manager.store.releases('docker:old')==[]
+        assert manager.store.app('docker:recent').detected['missing_since'] and manager.store.app('docker:recent').error
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_transient_model_failure_retries_after_the_cooldown_three_times(tmp_path,monkeypatch):
+    app,releases=_many(1)
+    manager=Coordinator(runtime(tmp_path))
+    attempts=[]
+    async def collect(*args,**kwargs):
+        return [app],releases,[]
+    async def ready(*args):
+        return True
+    async def classify(release,app_,settings,**kwargs):
+        attempts.append(release.version)
+        return release.model_copy(update={'classification':{'status':'unknown','items':[],'tags':[],'error':'local: RemoteProtocolError'},'classification_key':classification_key(release,app_,settings)})
+    monkeypatch.setattr(service,'collect',collect)
+    monkeypatch.setattr(service,'classify_release',classify)
+    monkeypatch.setattr(manager,'local_ready',ready)
+    try:
+        backlog=[]
+        for _ in range(5):
+            await manager.poll()
+            backlog.append(manager.store.get('analysis_backlog'))
+        assert backlog==[1,1,1,0,0] and len(attempts)==5
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_stored_pending_release_missing_from_the_source_is_relabelled(tmp_path,monkeypatch):
+    # HA lists notes only for its newest version; an older stored one with an old failed label must not stick.
+    app,releases=_many(2)
+    manager=Coordinator(runtime(tmp_path))
+    try:
+        old=releases[0].model_copy(update={'classification':{'status':'unknown','error':'old prompt failed'},'classification_key':'old'})
+        manager.store.save_app(app); manager.store.save_release(old)
+    finally:
+        manager.close()
+    calls,_=await _run(tmp_path,monkeypatch,[app],releases[1:])
+    assert ('big','1.1.0') in calls and ('big','1.2.0') in calls
