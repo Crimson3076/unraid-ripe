@@ -288,6 +288,11 @@
 
   function normalized(value) {return String(value??'').toLowerCase().replace(/\s+/g,' ').trim();}
   function hasEvidence(quote, notes) {const q=normalized(quote);return q.length>0&&normalized(notes).includes(q);}
+  function tidy(value) {
+    // A changelog line as plain reading text: markdown links, reference links and emphasis removed, code kept as code.
+    return h(String(value??'')).replace(/\[([^\]]+)\]\[[^\]]*\]/g,'$1').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+      .replace(/(\*\*|__)(.+?)\1/g,'$2').replace(/`([^`]+)`/g,'<code>$1</code>');
+  }
   function plainMarkdown(value) {
     // Show quoted source text without raw Markdown syntax; nothing but escaped text and http(s) links is rendered.
     return h(String(value??'')).replace(/!?\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,(m,label,url)=>`<a href="${url}" target="_blank" rel="noopener noreferrer">${label||url}</a>`).replace(/\[([^\]]+)\]\([^)]*\)/g,'$1').replace(/^\s{0,3}#{1,6}\s+/gm,'').replace(/(\*\*|__)(.+?)\1/g,'$2').replace(/`([^`]+)`/g,'$1');
@@ -349,19 +354,25 @@
     return null;
   }
   const kindLabels={deprecation:'Deprecated',migration:'Migration',breaking:'Breaking'};
+  const GROUP_SHOWN=6;
   function rollupBullet(item,label,verdict) {
     const states={applies:['applies','Applies to you'],might_apply:['might','Might apply'],does_not_apply:['no','Doesn’t apply to you']};
     const [cls,text]=verdict?(states[verdict.status]||states.applies):[];
     const badge=verdict?`<span class="applies-chip ${cls}" title="${h(verdict.reason||'')}">${h(text)}</span>`:'';
     const kind=item.kind&&kindLabels[item.kind]?`<span class="kind-chip">${h(kindLabels[item.kind])}</span>`:'';
     const why=verdict?.reason&&verdict.status!=='applies'?`<div class="applies-reason">${h(verdict.reason)}</div>`:'';
-    return `<li class="${verdict?.status==='does_not_apply'?'not-applicable':''}"><span>${h(item.text)}</span> ${kind}${badge}${item.source==='release'?`<span class="rollup-from">${h(item.release)}</span>`:''}<details class="cite"><summary aria-label="Show the source line">source</summary>${evidence(item.evidence,label)}</details>${why}</li>`;
+    const listed=item.listed?` <span class="listed">(${h(item.listed)} listed)</span>`:'';
+    return `<li class="${verdict?.status==='does_not_apply'?'not-applicable':''}"><span>${tidy(item.text)}</span>${listed} ${kind}${badge}${item.source==='release'?`<span class="rollup-from">${h(item.release)}</span>`:''}<details class="cite"><summary aria-label="Show the source line">source</summary>${evidence(item.evidence,label)}</details>${why}</li>`;
   }
   function groupsHtml(view,groups,itemsOf,more,withVerdicts) {
     return Object.entries(rollupGroups).map(([group,[sym,label]])=>{
       const items=itemsOf(group);if(!items.length)return '';
-      const extra=more?.[group]?`<li class="more-line">+${h(more[group])} more</li>`:'';
-      return `<div class="rollup-group ${h(group)}"><h3>${icon(sym)}${h(label)}</h3><ul>${items.map(item=>rollupBullet(item,item.source==='release'?`Release ${item.release}`:rollupSources[item.source],withVerdicts&&['action','security'].includes(group)?itemApplicability(view,item):null)).join('')}${extra}</ul></div>`;
+      const bullet=item=>rollupBullet(item,item.source==='release'?`Release ${item.release}`:rollupSources[item.source],withVerdicts&&['action','security'].includes(group)?itemApplicability(view,item):null);
+      // Long groups show their first few lines; the rest stay one tap away.
+      const shown=items.slice(0,GROUP_SHOWN),rest=items.slice(GROUP_SHOWN),hiddenCount=rest.length+(more?.[group]||0);
+      const extra=rest.length?`<details class="more-items"><summary>Show ${h(hiddenCount)} more</summary><ul>${rest.map(bullet).join('')}${more?.[group]?`<li class="more-line">+${h(more[group])} not listed</li>`:''}</ul></details>`
+        :(more?.[group]?`<p class="more-line">+${h(more[group])} more</p>`:'');
+      return `<div class="rollup-group ${h(group)}"><h3>${icon(sym)}${h(label)}<span class="group-count">${h(items.length+(more?.[group]||0))}</span></h3><ul>${shown.map(bullet).join('')}</ul>${extra}</div>`;
     }).join('');
   }
   function rollupPanel(view) {

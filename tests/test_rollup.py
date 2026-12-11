@@ -46,7 +46,7 @@ def test_rollup_groups_labels_and_cites_each_release():
                                            'evidence': TOKEN, 'kind': 'migration'}]
     assert rollup['groups']['features'][0]['release'] == '2026.6.4'
     assert 'fixes' not in rollup['groups']  # docs-only lines are not shown
-    assert rollup['headline'] == 'What you need to do: Reauthenticate after updating (+1 more)'
+    assert rollup['headline'] == 'What you need to do: Reauthenticate after updating'
     assert rollup['no_notes'] == ['2026.6.6', '2026.7.2']
 
 
@@ -306,3 +306,8 @@ async def test_compressed_blob_is_decoded_once():
         async with client:
             response = await reader.request('ghcr.io', 'owner/app', 'blobs/sha256:' + 'e' * 64)
             assert response.json() == {'config': {'Labels': {'a': 'b'}}}
+
+
+def test_manifest_items_ignore_non_version_values():
+    diff = [{'file': 'package.json', 'removed': ['"test": "mocha",'], 'added': ['"type": "module",', '"test": "jest",', '"react": "^19.1.0",']}]
+    assert [i['text'] for i in manifest_items(diff)] == ['react 19.1.0 added']
