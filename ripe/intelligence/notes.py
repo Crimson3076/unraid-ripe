@@ -63,6 +63,7 @@ class Item:
     section: str = ''
     auto: str | None = None   # category decided without a model
     advisory: list[str] = field(default_factory=list)
+    children: list[str] = field(default_factory=list)  # a list introduced by this line ("The following APIs:")
 
     @property
     def risky(self) -> bool:
@@ -114,10 +115,24 @@ def _join_wrapped(lines: list[str]) -> list[str]:
     return out
 
 
-def segment(notes: str) -> list[Item]:
-    """Split notes into labelled-later items. Order follows the notes; ids are 1-based and stable for the text."""
-    items: list[Item] = []
-    seen: set[str] = set()
+@dataclass
+class _Entry:
+    text: str
+    section: str
+    bullet: bool
+    indent: int
+
+
+def _words(text: str) -> int:
+    return len(re.findall(r"[A-Za-z]{2,}", _URL.sub('', _LINK_TEXT.sub(r'\1', text))))
+
+
+# "This is GHSA-p5f5-3p5g-rfjw. We thank @x for reporting this security issue." credits the line above it.
+_ATTRIBUTION_LINE = re.compile(r"^(?:this (?:is|was|fixes|addresses|resolves)\s+\[?|\[?)(?:CVE-\d{4}-\d+|GHSA-)", re.I)
+
+
+def _lines(notes: str) -> list[_Entry]:
+    entries: list[_Entry] = []
     section = ''
     skipping = False
     fenced = False
@@ -138,17 +153,56 @@ def segment(notes: str) -> list[Item]:
         if skipping or _NOISE.search(raw):
             continue
         text = _clean(raw)
-        # Count words a reader sees: link targets and bare URLs do not make a line meaningful.
-        words = len(re.findall(r"[A-Za-z]{2,}", _URL.sub('', _LINK_TEXT.sub(r'\1', text))))
-        if words < (2 if is_bullet else 3):
+        if not is_bullet and text.endswith(':') and _words(text) <= 3:
+            section = text.strip(' *_:')[:80]  # "Fixed:" is a heading, not a change
             continue
-        key = ' '.join(text.casefold().split())
+        # Count words a reader sees: link targets and bare URLs do not make a line meaningful.
+        if _words(text) < (2 if is_bullet else 3):
+            continue
+        entries.append(_Entry(text, section, is_bullet, len(raw) - len(raw.lstrip())))
+    return entries
+
+
+def _listy(children: list[_Entry]) -> bool:
+    """Children that read as a list of names (APIs, flags, packages), not as separate changes."""
+    short = sum(1 for c in children if c.text.startswith('`') or _words(c.text) <= 6)
+    return len(children) >= 2 and short >= 0.6 * len(children)
+
+
+def segment(notes: str) -> list[Item]:
+    """Split notes into labelled-later items. Order follows the notes; ids are 1-based and stable for the text."""
+    entries = _lines(notes)
+    items: list[Item] = []
+    seen: set[str] = set()
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        advisory = sorted({m.upper() for m in ADVISORY.findall(entry.text)})
+        if _ATTRIBUTION_LINE.match(entry.text) and items and advisory:
+            # Credit for the change above: its advisory IDs belong to that line, which is now a security item.
+            items[-1].advisory = sorted(set(items[-1].advisory) | set(advisory))
+            items[-1].auto = 'security'
+            continue
+        children: list[_Entry] = []
+        if entry.text.endswith(':') and _words(entry.text) >= 3:
+            look = index
+            while look < len(entries) and entries[look].bullet and entries[look].section == entry.section \
+                    and (not entry.bullet or entries[look].indent > entry.indent):
+                children.append(entries[look])
+                look += 1
+            if _listy(children):
+                index = look
+            else:
+                children = []
+        key = ' '.join(entry.text.casefold().split())
         if key in seen:
             continue
         seen.add(key)
-        advisory = sorted({m.upper() for m in ADVISORY.findall(text)})
-        auto = 'security' if advisory else _auto_category(text, section)
-        items.append(Item(id=len(items) + 1, text=text, section=section, auto=auto, advisory=advisory))
+        advisory = sorted(set(advisory) | {m.upper() for c in children for m in ADVISORY.findall(c.text)})
+        auto = 'security' if advisory else _auto_category(entry.text, entry.section)
+        items.append(Item(id=len(items) + 1, text=entry.text, section=entry.section, auto=auto, advisory=advisory,
+                          children=[c.text for c in children]))
     if len(items) > MAX_ITEMS:
         # Keep everything risky or advisory-bearing; trim ordinary lines from the end.
         keep = {i.id for i in items if i.advisory or i.risky}

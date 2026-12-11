@@ -16,9 +16,11 @@ LABELS = {'action': 'What you need to do', 'security': 'Security', 'features': '
 GROUP_OF = {'breaking': 'action', 'migration': 'action', 'deprecation': 'action', 'security': 'security',
             'feature': 'features', 'fix': 'fixes', 'performance': 'fixes', 'under_the_hood': 'under_the_hood'}
 LIMITS = {'fixes': 40, 'under_the_hood': 15}
+MANIFEST_SHOWN = 5
 SOURCE = 'labels-v1'
 Groups = dict[str, list[dict]]
-_PIN = re.compile(r'^\s*"?(@?[\w.\-/]+)"?\s*(?:[:=]=?|[<>~^!]=?|@)\s*"?[\^~>=<v]*([\w.\-+]+)"?,?\s*$')
+# The version must start with a digit: "type": "module" and "test": "jest" are not dependencies.
+_PIN = re.compile(r'^\s*"?(@?[\w.\-/]+)"?\s*(?:[:=]=?|[<>~^!]=?|@)\s*"?[\^~>=<v]*(\d[\w.\-+]*)"?,?\s*$')
 _GO_PIN = re.compile(r'^\s*([\w.\-]+\.[\w.\-/]+)\s+(v\d[\w.\-+]*)(?:\s*//.*)?$')
 
 
@@ -106,6 +108,8 @@ def collect_groups(releases: list[Release]) -> tuple[Groups, dict[str, int]]:
                 more[group] += 1
                 continue
             item = {'text': row['text'], 'source': 'release', 'release': release.version, 'evidence': row['evidence']}
+            if row.get('listed'):
+                item['listed'] = row['listed']
             if row['category'] in ('deprecation', 'migration', 'breaking'):
                 item['kind'] = row['category']
             groups[group].append(item)
@@ -113,11 +117,12 @@ def collect_groups(releases: list[Release]) -> tuple[Groups, dict[str, int]]:
 
 
 def headline(groups: Groups, installed: str | None, missing: int) -> str:
-    total = sum(len(items) for items in groups.values())
+    """One line: the first thing to do (with how many more), else the most important group's first item."""
     for group in GROUPS:
-        if groups.get(group):
-            extra = f' (+{total - 1} more)' if total > 1 else ''
-            return f"{LABELS[group]}: {groups[group][0]['text']}{extra}"
+        items = groups.get(group) or []
+        if items:
+            extra = f' (+{len(items) - 1} more)' if len(items) > 1 else ''
+            return f"{LABELS[group]}: {items[0]['text']}{extra}"
     if missing:
         return f"Nothing notable found since {installed}; {missing} {'release has' if missing == 1 else 'releases have'} no notes."
     return f'Nothing notable found since {installed}.'
@@ -142,8 +147,11 @@ def build_rollup(app: AppRecord, installed: str | None, latest: str | None, pend
         return None
     no_notes = [r.version for r in pending if not r.notes.strip()]
     groups, more = collect_groups(pending)
-    facts = image_items(image_diff) + manifest_items(manifest_diff)
+    manifest = manifest_items(manifest_diff)
+    facts = image_items(image_diff) + manifest[:MANIFEST_SHOWN]
     groups['under_the_hood'] = facts + groups['under_the_hood']
+    if len(manifest) > MANIFEST_SHOWN:
+        more['under_the_hood'] = more.get('under_the_hood', 0) + len(manifest) - MANIFEST_SHOWN
     labelled = [r for r in with_notes if _labelled(r)]
     unlabelled = [r for r in with_notes if not _labelled(r)]
     result: dict[str, Any] = {'installed': installed, 'latest': latest, 'releases': [r.version for r in pending],

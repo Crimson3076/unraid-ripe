@@ -429,3 +429,34 @@ def test_prompt_digest_tracks_actual_prompt_content(monkeypatch):
     assert prompt_digest('applicability-v2') != first and len(first) == 64
     with pytest.raises(ValueError):
         prompt_digest('../../secret')
+
+
+ADGUARD_NOTES = '''### Removed
+- The following deprecated HTTP APIs:
+  - `GET /control/blocked_services/list`
+  - `GET /control/blocked_services/services`
+  - `POST /control/stats_config`
+### Security
+- AdGuard Home is now more resistant to JIGGLE attacks.
+
+  This is GHSA-p5f5-3p5g-rfjw. We thank @Nora-Qiu for reporting this security issue.
+- QUIC connections are now protected from unbounded reads.
+Fixed:
+- Panic on binding to a busy port (#8656).
+Bug fixes in this release include:
+- The theme selected in the new web interface not being saved after a reload.
+- DHCP server persisting uncommitted leases with zero expiry.
+'''
+
+
+def test_segment_folds_lists_and_credits_into_their_parent():
+    from ripe.intelligence.notes import segment
+    items = segment(ADGUARD_NOTES)
+    texts = [i.text for i in items]
+    assert texts[0] == 'The following deprecated HTTP APIs:' and len(items[0].children) == 3
+    assert not any(t.startswith('`GET') or t.startswith('This is GHSA') for t in texts)
+    jiggle = next(i for i in items if 'JIGGLE' in i.text)
+    assert jiggle.advisory == ['GHSA-P5F5-3P5G-RFJW'] and jiggle.auto == 'security'
+    assert 'Fixed:' not in texts and items[texts.index('Panic on binding to a busy port (#8656).')].section == 'Fixed'
+    # Full sentences after an intro line stay separate items.
+    assert 'DHCP server persisting uncommitted leases with zero expiry.' in texts
