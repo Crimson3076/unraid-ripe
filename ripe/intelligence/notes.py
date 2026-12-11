@@ -22,6 +22,7 @@ _NOISE = re.compile(
     r"^\s*https?://\S+\s*$|"                             # bare link
     r"^\s*!\[[^\]]*\]\([^)]*\)\s*$|"                     # image only
     r"^\s*<!--.*-->\s*$|^\s*</?\w+[^>]*>\s*$|"           # html comment / lone tag
+    r"^\s*<\w+[^>]*\bhidden\b|"                          # hidden markup (Unraid release-note markers)
     r"made (?:their|his|her) first contribution|"
     r"^\s*[-=|:\s]{3,}$",                                # table rule / hr
     re.I)
@@ -32,9 +33,10 @@ _ATTRIBUTION = re.compile(
 # "**deps**: …", "deps(dev): …", "(deps) …": a dependency-scoped changelog line, whatever the verb.
 _DEP_SCOPE = re.compile(r"^\W{0,4}(?:\*\*|__)?\s*(?:deps|deps-dev|dev-deps|dependencies|dependency updates?)\s*(?:\*\*|__)?\s*[:)\]]", re.I)
 _SCOPE_PREFIX = re.compile(r"^(?:\*\*|__)[^*_]{1,30}(?:\*\*|__)\s*:\s*")
-_RENOVATE_SECURITY = re.compile(r"\[security\]", re.I)
 # Unraid OS notes list base packages as "openssh: version 10.2p1 (CVE-…)".
-_PACKAGE_VERSION = re.compile(r"^[\w.+-]{2,40}:\s+version\s+\S+", re.I)
+_PACKAGE_VERSION = re.compile(r"^(?:\[[\w.+-]{2,60}\]\([^)]*\)|[\w.+-]{2,40}):\s+version\s+\S+", re.I)
+# A dependency/package line that says it is a security fix, even without an advisory ID.
+_SECURITY_NOTE = re.compile(r"\[security\]|\bsecurity (?:fix|update|release|patch)", re.I)
 _LINK_TEXT = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _URL = re.compile(r"https?://\S+")
 _BOT = re.compile(
@@ -83,7 +85,7 @@ def _auto_category(text: str, section: str) -> str | None:
     bare = _SCOPE_PREFIX.sub('', text)
     if _DEP_SCOPE.match(text) or _BOT.search(bare) or _PACKAGE_VERSION.match(text):
         # Renovate marks dependency updates that close an advisory with "[security]".
-        return 'security' if _RENOVATE_SECURITY.search(text) else 'under_the_hood'
+        return 'security' if _SECURITY_NOTE.search(text) else 'under_the_hood'
     if _HOUSEKEEPING.match(text):
         return 'skip'
     if _DOCS.match(text) or re.fullmatch(r"\s*(?:docs?|documentation)\s*", section, re.I):

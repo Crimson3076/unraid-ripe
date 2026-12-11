@@ -84,6 +84,16 @@ def test_real_changelog_shapes_from_the_live_log_are_handled_without_a_model():
     assert all(has_evidence(i.text, notes) for i in items)  # no wrapped link became its own line
 
 
+def test_unraid_package_lines_from_the_live_spot_check():
+    notes = ('## Updated packages (59)\n'
+             '- libarchive: version 3.8.10 -> 3.8.11 (security fix noted; no CVE IDs listed)\n'
+             '- [dynamix.unraid.net](<http://dynamix.unraid.net>): version 4.37.11-2 -> 4.37.12\n'
+             '- lz4: version 1.10.0-3 -> 1.11.1\n'
+             '<span hidden data-unraid-release-notes="5fc91b7c" data-x="1"></span>\n')
+    assert [(i.auto, i.text.split(':')[0]) for i in segment(notes)] == [
+        ('security', 'libarchive'), ('under_the_hood', '[dynamix.unraid.net](<http'), ('under_the_hood', 'lz4')]
+
+
 def test_negated_breaking_wording_is_not_risky():
     items = segment('This is not a breaking change.\nThis is a breaking change for plugins.\nfeat!: drop Python 3.9 support')
     assert [i.risky for i in items] == [False, True, True]

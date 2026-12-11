@@ -367,3 +367,11 @@ def test_model_severity_needs_support_from_the_line_itself():
     assert bare.status != 'recommended_now' and 'critical' not in bare.reason
     for line in ('Fixes an unauthenticated RCE in the API.', 'CVSS 9.8 path traversal fixed', 'Authentication bypass fixed'):
         assert build_view(app(),[release('1.1.0',1,classification=SEC(severity='high',evidence=line))],Settings(),NOW).status == 'recommended_now'
+
+
+def test_reason_names_a_few_advisories_and_counts_the_rest():
+    notes = ' '.join(f'CVE-2026-{1000 + n}' for n in range(300))
+    r = release('1.1.0', 4, classification=SEC(evidence=notes)).model_copy(update={'notes': notes})
+    v = build_view(app(), [r], Settings(), NOW)
+    assert 'CVE-2026-1000, CVE-2026-1001, CVE-2026-1002, CVE-2026-1003 and 296 more advisories' in v.reason
+    assert len(v.reason) < 400
