@@ -68,13 +68,14 @@
   function chip(status,label) {const valid=Object.hasOwn(labels,status)?status:'unknown';return `<span class="status-chip ${valid}">${icon(statusIcons[valid])}${h(label || labels[valid])}</span>`;}
   function tagChips(values,quotes={}) {return (values || []).filter(t=>Object.hasOwn(tags,t)).map(t=>`<span class="tag-chip ${h(t)}"${quotes[t]?` title="Evidence: ${h(quotes[t])}"`:''}>${icon(tags[t][0])}${h(tags[t][1])}</span>`).join('');}
   function avatar(app) {const initials=app.name.split(/[\s_-]+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase();let hash=0;for(const c of app.name)hash=(hash*31+c.charCodeAt(0))|0;const palettes=[['#eaf0e5','#62844b'],['#e7f0f4','#5c8197'],['#fff0e5','#ce8454'],['#efeaf5','#9580ad'],['#f6ede9','#b78d77']];const palette=Math.abs(hash)%palettes.length;return `<span class="app-avatar avatar-p${palette}" aria-hidden="true">${h(initials)}</span>`;}
-  function versions(view) {const app=view.app;return `<div class="version-track"><div><span class="track-label">Installed</span><span class="track-value">${h(app.installed_version || 'Unknown')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Recommended</span><span class="track-value target-value">${h(view.recommended_version || '—')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Latest</span><span class="track-value">${h(view.latest_version || app.latest_version || 'Unknown')}</span></div></div>`;}
+  function versions(view) {const app=view.app;return `<div class="version-track"><div><span class="track-label">Installed${view.installed_estimate?' (estimated)':''}</span><span class="track-value">${h(installedLabel(view))}</span></div><span class="track-arrow">→</span><div><span class="track-label">Recommended</span><span class="track-value target-value">${h(view.recommended_version || '—')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Latest</span><span class="track-value">${h(view.latest_version || app.latest_version || 'Unknown')}</span></div></div>`;}
   function statusLabel(view) {return view.status==='waiting' && Number.isFinite(view.days_remaining) ? `${view.days_remaining} ${view.days_remaining===1?'day':'days'} to go` : view.status_label || labels[view.status];}
   function hardSignals(signals) {return (signals||[]).map(s=>`<div class="hard-signal">${icon('alert')}${h(s)}</div>`).join('');}
   function needsMapping(app) {return Boolean(app.detected?.mapping_hint)&&!app.upstream_repo;}
+  function installedLabel(view) {return view.app.installed_version||(view.installed_estimate?`≈ ${view.installed_estimate}`:'Unknown');}
   function versionLine(view) {
-    const app=view.app,installed=app.installed_version||'Unknown',latest=view.latest_version||app.latest_version,target=view.recommended_version||latest;
-    if(view.status==='up_to_date'||!latest||latest===installed)return `<div class="version-line"><span>${h(installed)}</span></div>`;
+    const app=view.app,installed=installedLabel(view),latest=view.latest_version||app.latest_version,target=view.recommended_version||latest;
+    if(view.status==='up_to_date'||!latest||latest===(app.installed_version||view.installed_estimate))return `<div class="version-line"><span>${h(installed)}</span></div>`;
     return `<div class="version-line"><span>${h(installed)}</span><span class="version-arrow" aria-label="to">→</span><strong class="target-value">${h(target)}</strong>${target!==latest?`<span class="muted">· latest ${h(latest)}</span>`:''}</div>`;
   }
   function appCard(view,compact=false) {

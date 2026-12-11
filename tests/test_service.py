@@ -162,7 +162,8 @@ async def test_unknown_installed_version_only_queues_releases_since_image_creati
     app,releases=_many(30,installed=None)
     app.image_created_at=utcnow()-timedelta(days=100-27)
     calls,_=await _run(tmp_path,monkeypatch,[app],releases)
-    assert {v for _,v in calls}=={'1.28.0','1.29.0','1.30.0'}
+    # The image date gives an estimated installed version (1.27.0): newer releases first, then its rollback notes.
+    assert [v for _,v in calls]==['1.30.0','1.29.0','1.28.0','1.27.0']
     app2,releases2=_many(30,installed=None)
     calls,_=await _run(tmp_path/'b' if (tmp_path/'b').mkdir() is None else tmp_path,monkeypatch,[app2],releases2)
     assert calls==[]

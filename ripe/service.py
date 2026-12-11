@@ -146,12 +146,12 @@ class Coordinator:
         """Rollup and rollback are rebuilt from the stored labels on every read, so they can never go stale."""
         settings = settings or self.settings()
         app = view.app
-        installed = app.installed_version or app.installed_digest
+        installed = app.installed_version or view.installed_estimate or app.installed_digest
         shown = view.pending[-settings.analysis_cap:] if view.pending else []
         view.rollup = build_rollup(app, installed, rollup_latest(app, view.pending), shown,
                                    image_diff=app.detected.get('image_diff'), manifest_diff=app.detected.get('manifest_diff'),
                                    total=len(view.pending))
-        view.rollback = build_rollback(app.installed_version, rollback_window(view.history, settings))
+        view.rollback = build_rollback(app.installed_version or view.installed_estimate, rollback_window(view.history, settings))
         return view
 
     @staticmethod
@@ -400,7 +400,8 @@ class Coordinator:
                     # or releases above an authoritative latest don't use up the cap.
                     span = build_view(app, app_releases, settings)
                     shown = {r.id for r in span.pending}
-                    unknown_installed = parse_version(app.installed_version) is None
+                    # A rolling-tag image with an estimated version is analysed like a versioned one.
+                    unknown_installed = parse_version(app.installed_version) is None and span.installed_estimate is None
                     pending = newest_first([r for r in app_releases if is_pending(r, app) and (unknown_installed or r.id in shown)])
                     # An installed version that can't be ordered means the span is unknown: label only the newest few for context.
                     cap = min(settings.analysis_cap, UNKNOWN_SPAN_CAP) if unknown_installed else settings.analysis_cap

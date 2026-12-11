@@ -199,9 +199,33 @@ def _is_ripe(release: Release, pending: list[Release], all_releases: list[Releas
     return earliest is None or earliest >= deadline
 
 
+ESTIMATE_TOLERANCE = timedelta(hours=12)
+
+
+def estimate_installed(app: AppRecord, releases: list[Release]) -> str | None:
+    """For an image on a rolling tag: the newest stable release published by the time the image was built
+    (plus a little slack, since release images are usually built shortly after the release is published)."""
+    if parse_version(app.installed_version) is not None or app.latest_only or app.image_created_at is None \
+            or app.detected.get("local_build"):
+        return None
+    cutoff = _aware(app.image_created_at) + ESTIMATE_TOLERANCE
+    out = [r for r in releases if (v := parse_version(r.version)) is not None and not v.is_prerelease
+           and not r.prerelease and r.published_at is not None and _aware(r.published_at) <= cutoff]
+    return max(out, key=lambda r: parse_version(r.version)).version if out else None
+
+
 def build_view(app: AppRecord, releases: list[Release], settings: Settings,
                now: datetime | None = None) -> AppView:
-    view = _build_view(app, releases, settings, now)
+    estimate = estimate_installed(app, releases)
+    if estimate:
+        view = _build_view(app.model_copy(update={"installed_version": estimate}), releases, settings, now)
+        view.app, view.installed_estimate = app, estimate
+        tag = (app.image or '').rsplit(':', 1)[-1] if ':' in (app.image or '').rsplit('/', 1)[-1] else 'latest'
+        built = _aware(app.image_created_at).date().isoformat()
+        note = f"Installed version estimated as {estimate} from the image date ({built}, rolling :{tag} tag)."
+        view.reason = f"{note} {view.reason}".strip()
+    else:
+        view = _build_view(app, releases, settings, now)
     if not app.error:
         status = str(app.detected.get("registry_status") or "")
         if view.status == "unknown" and status.startswith("Private image"):

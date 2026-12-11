@@ -119,6 +119,8 @@ class AppView(BaseModel):
     rollback: dict[str, Any] | None = None
     reason: str = ""
     next_ripe_at: datetime | None = None
+    # Rolling tags (:latest, :main, :stable) carry no version: the newest release out when the image was built.
+    installed_estimate: str | None = None
     sidecars: list["AppView"] = Field(default_factory=list)
 
 
