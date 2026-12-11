@@ -176,9 +176,14 @@ async def test_own_login_comes_from_probe_and_web_ui_label():
 
 async def test_upstream_repo_signals_in_order():
     label = {'org.opencontainers.image.source': 'https://github.com/jellyfin/jellyfin'}
-    apps = await scan([container(1, 'a', 'x/a:1', labels=label), container(2, 'b', 'x/b:1'), container(3, 'jellyfin', 'lscr.io/linuxserver/jellyfin:latest',
-                       labels={'org.opencontainers.image.source': 'https://github.com/linuxserver/docker-jellyfin'})],
+    inherited = {'org.opencontainers.image.source': 'https://github.com/astral-sh/uv', 'org.opencontainers.image.version': '0.11.26-python3.13-alpine3.23'}
+    apps = await scan([container(1, 'a', 'x/jellyfin:1', labels=label), container(2, 'b', 'x/b:1'), container(3, 'jellyfin', 'lscr.io/linuxserver/jellyfin:latest',
+                       labels={'org.opencontainers.image.source': 'https://github.com/linuxserver/docker-jellyfin'}),
+                       container(4, 'Wizarr', 'ghcr.io/wizarrrr/wizarr:latest', labels=inherited)],
                       templates={'b': {'repo': 'tpl/b'}})
+    # A label inherited from the base image (uv) is neither the repo nor the version of the app.
+    assert apps['Wizarr'].upstream_repo is None and apps['Wizarr'].installed_version is None
+    assert apps['Wizarr'].detected['inherited_label'] == 'astral-sh/uv'
     assert (apps['a'].upstream_repo, apps['a'].detected['profile_evidence']['upstream_repo']) == ('jellyfin/jellyfin', 'OCI image source label')
     assert apps['b'].upstream_repo == 'tpl/b' and 'template' in apps['b'].detected['profile_evidence']['upstream_repo']
     assert apps['jellyfin'].upstream_repo == 'jellyfin/jellyfin' and 'linuxserver' in apps['jellyfin'].detected['profile_evidence']['upstream_repo']
