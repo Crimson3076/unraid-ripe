@@ -102,7 +102,9 @@ def _security_ready(release: Release, settings: Settings, now: datetime) -> bool
 def _security_detail(releases: list[Release]) -> str:
     severities = sorted({s for r in releases for s in _security_severities(r)})
     ids = sorted({i for r in releases for i in advisory_ids(r)})
-    parts = ([f"severity {', '.join(severities)}"] if severities else []) + ([", ".join(ids)] if ids else [])
+    # Unraid OS bundles hundreds of advisories; name a few and count the rest.
+    shown = ", ".join(ids[:4]) + (f" and {len(ids) - 4} more advisories" if len(ids) > 4 else "")
+    parts = ([f"severity {', '.join(severities)}"] if severities else []) + ([shown] if ids else [])
     return f" ({'; '.join(parts)})" if parts else ""
 
 
