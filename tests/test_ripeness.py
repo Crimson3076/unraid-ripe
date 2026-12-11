@@ -375,3 +375,31 @@ def test_reason_names_a_few_advisories_and_counts_the_rest():
     v = build_view(app(), [r], Settings(), NOW)
     assert 'CVE-2026-1000, CVE-2026-1001, CVE-2026-1002, CVE-2026-1003 and 296 more advisories' in v.reason
     assert len(v.reason) < 400
+
+
+def test_rolling_tag_estimates_the_installed_version_from_the_image_date():
+    # open-webui on :main: no version in the tag, image built 30 days ago, three releases since.
+    rolling = app(None, image='ghcr.io/open-webui/open-webui:main', image_created_at=NOW - timedelta(days=30),
+                  latest_version='1.3.0')
+    releases = [release('1.0.0', 40), release('1.1.0', 28), release('1.2.0', 20), release('1.3.0', 10),
+                release('1.4.0-rc1', 2, prerelease=True)]
+    v = build_view(rolling, releases, Settings(), NOW)
+    assert v.installed_estimate == '1.0.0' and v.app.installed_version is None
+    assert [r.version for r in v.pending] == ['1.1.0', '1.2.0', '1.3.0']
+    assert v.status != 'unknown' or 'estimated' in v.reason
+    assert v.reason.startswith('Installed version estimated as 1.0.0 from the image date (2026-09-27, rolling :main tag).')
+
+
+def test_release_published_just_after_the_image_build_counts_as_installed():
+    rolling = app(None, image='romm:latest', image_created_at=NOW - timedelta(days=10))
+    v = build_view(rolling, [release('2.0.0', 10 - 0.2), release('2.1.0', 3)], Settings(), NOW)
+    assert v.installed_estimate == '2.0.0' and [r.version for r in v.pending] == ['2.1.0']
+
+
+def test_no_estimate_for_versioned_latest_only_or_undated_images():
+    releases = [release('1.0.0', 40)]
+    assert build_view(app('1.0.0', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app(None, latest_only=True, image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app(None), releases, Settings(), NOW).installed_estimate is None
+    older = build_view(app(None, image_created_at=NOW - timedelta(days=90)), releases, Settings(), NOW)
+    assert older.installed_estimate is None and older.status == 'unknown'
