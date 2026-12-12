@@ -193,6 +193,15 @@ async def _structured(provider: str, model: str, prompt_name: str, payload: dict
 # ---------------------------------------------------------------------------------------------------------
 # Labelling
 
+def _with_list(item: Item) -> str:
+    """A line that introduces a list is judged with a preview of the list it introduces."""
+    if not item.children:
+        return item.text
+    preview = '; '.join(c[:80] for c in item.children[:5])
+    more = f' (+{len(item.children) - 5} more)' if len(item.children) > 5 else ''
+    return f'{item.text} {preview}{more}'
+
+
 def _rule_label(item: Item) -> dict:
     return {'id': item.id, 'category': item.auto, 'text': '' if item.auto == 'skip' else item.text,
             'severity': 'none', 'notable': False}
@@ -212,7 +221,7 @@ async def _label_with(provider: str, items: list[Item], app: AppRecord, release:
         # Only public release text, the public app name and version: the same allowlist for both providers.
         payload = {'app': name, 'version': redact_text(release.version, private=True),
                    'items': [{'id': i.id, 'section': redact_text(i.section, private=True),
-                              'text': redact_text(i.text, private=True)} for i in group]}
+                              'text': redact_text(_with_list(i), private=True)} for i in group]}
         try:
             part, _ = await _structured(provider, model, prompt, payload, schema, settings, gemini_key,
                                         log_call, release.id, index,
@@ -256,6 +265,8 @@ def build_classification(items: list[Item], labels: dict[int, dict]) -> dict:
                'source': 'rule' if item.auto else 'model', 'risky': item.risky}
         if item.advisory:
             row['advisory'] = item.advisory
+        if item.children:
+            row['listed'] = len(item.children)
         rows.append(row)
     labelled = [r for r in rows if r['category'] is not None]
     pick = lambda *cats: [r for r in labelled if r['category'] in cats]
@@ -298,7 +309,7 @@ def _unknown(reason: str, items: list[Item] | None = None) -> dict:
     return {'status': 'unknown', 'items': rows, 'summary': '', 'summary_evidence': '', 'tags': [],
             'tag_evidence': {}, 'security': [], 'breaking': [], 'migration': [], 'big_features': [],
             'keyword_hits_addressed': [], 'keyword_warnings': [], 'confidence': 'low', 'error': reason,
-            'prompt_version': PROMPT_VERSION, 'provenance': []}
+            'provenance': []}
 
 
 async def classify_release(release: Release, app: AppRecord, settings: Settings, *,

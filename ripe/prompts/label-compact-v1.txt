@@ -12,9 +12,10 @@ category, choose one:
 - performance: faster, lighter or more efficient, with no new capability
 - under_the_hood: dependency, runtime, base image, build or internal refactor with no visible effect
 - docs: documentation only
-- skip: not a change (thanks, links, release housekeeping, headings, marketing)
+- skip: not a change itself: thanks and credits, links, release housekeeping, headings, introductions, marketing or narrative prose ("Dealing with panics is bad enough…", "We are adopting a new versioning model…"), and lines that only repeat or summarise changes listed elsewhere
 Rules:
 - Use breaking/migration/deprecation sparingly: most lines in a release are fix, feature or under_the_hood.
+- A line ending in ":" may be followed by a preview of the list it introduces; label the whole list once.
 - Judge by meaning, not keywords. "No migration needed" or "not a breaking change" is NOT migration or breaking. A section heading such as "Breaking Changes" is strong evidence, but label each line by what it says.
 - Add "severity" (low, medium, high or critical) only for security items; use high or critical only when the item itself says so or describes remote/unauthenticated exploitation.
 - Add "notable": true only for a feature most users of this app would notice. Otherwise leave both fields out.

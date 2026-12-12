@@ -68,13 +68,14 @@
   function chip(status,label) {const valid=Object.hasOwn(labels,status)?status:'unknown';return `<span class="status-chip ${valid}">${icon(statusIcons[valid])}${h(label || labels[valid])}</span>`;}
   function tagChips(values,quotes={}) {return (values || []).filter(t=>Object.hasOwn(tags,t)).map(t=>`<span class="tag-chip ${h(t)}"${quotes[t]?` title="Evidence: ${h(quotes[t])}"`:''}>${icon(tags[t][0])}${h(tags[t][1])}</span>`).join('');}
   function avatar(app) {const initials=app.name.split(/[\s_-]+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase();let hash=0;for(const c of app.name)hash=(hash*31+c.charCodeAt(0))|0;const palettes=[['#eaf0e5','#62844b'],['#e7f0f4','#5c8197'],['#fff0e5','#ce8454'],['#efeaf5','#9580ad'],['#f6ede9','#b78d77']];const palette=Math.abs(hash)%palettes.length;return `<span class="app-avatar avatar-p${palette}" aria-hidden="true">${h(initials)}</span>`;}
-  function versions(view) {const app=view.app;return `<div class="version-track"><div><span class="track-label">Installed</span><span class="track-value">${h(app.installed_version || 'Unknown')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Recommended</span><span class="track-value target-value">${h(view.recommended_version || '—')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Latest</span><span class="track-value">${h(view.latest_version || app.latest_version || 'Unknown')}</span></div></div>`;}
+  function versions(view) {const app=view.app;return `<div class="version-track"><div><span class="track-label">Installed${view.installed_estimate?' (estimated)':''}</span><span class="track-value">${h(installedLabel(view))}</span></div><span class="track-arrow">→</span><div><span class="track-label">Recommended</span><span class="track-value target-value">${h(view.recommended_version || '—')}</span></div><span class="track-arrow">→</span><div><span class="track-label">Latest</span><span class="track-value">${h(view.latest_version || app.latest_version || 'Unknown')}</span></div></div>`;}
   function statusLabel(view) {return view.status==='waiting' && Number.isFinite(view.days_remaining) ? `${view.days_remaining} ${view.days_remaining===1?'day':'days'} to go` : view.status_label || labels[view.status];}
   function hardSignals(signals) {return (signals||[]).map(s=>`<div class="hard-signal">${icon('alert')}${h(s)}</div>`).join('');}
   function needsMapping(app) {return Boolean(app.detected?.mapping_hint)&&!app.upstream_repo;}
+  function installedLabel(view) {return view.app.installed_version||(view.installed_estimate?`≈ ${view.installed_estimate}`:'Unknown');}
   function versionLine(view) {
-    const app=view.app,installed=app.installed_version||'Unknown',latest=view.latest_version||app.latest_version,target=view.recommended_version||latest;
-    if(view.status==='up_to_date'||!latest||latest===installed)return `<div class="version-line"><span>${h(installed)}</span></div>`;
+    const app=view.app,installed=installedLabel(view),latest=view.latest_version||app.latest_version,target=view.recommended_version||latest;
+    if(view.status==='up_to_date'||!latest||latest===(app.installed_version||view.installed_estimate))return `<div class="version-line"><span>${h(installed)}</span></div>`;
     return `<div class="version-line"><span>${h(installed)}</span><span class="version-arrow" aria-label="to">→</span><strong class="target-value">${h(target)}</strong>${target!==latest?`<span class="muted">· latest ${h(latest)}</span>`:''}</div>`;
   }
   function appCard(view,compact=false) {
@@ -287,6 +288,11 @@
 
   function normalized(value) {return String(value??'').toLowerCase().replace(/\s+/g,' ').trim();}
   function hasEvidence(quote, notes) {const q=normalized(quote);return q.length>0&&normalized(notes).includes(q);}
+  function tidy(value) {
+    // A changelog line as plain reading text: markdown links, reference links and emphasis removed, code kept as code.
+    return h(String(value??'')).replace(/\[([^\]]+)\]\[[^\]]*\]/g,'$1').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+      .replace(/(\*\*|__)(.+?)\1/g,'$2').replace(/`([^`]+)`/g,'<code>$1</code>');
+  }
   function plainMarkdown(value) {
     // Show quoted source text without raw Markdown syntax; nothing but escaped text and http(s) links is rendered.
     return h(String(value??'')).replace(/!?\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,(m,label,url)=>`<a href="${url}" target="_blank" rel="noopener noreferrer">${label||url}</a>`).replace(/\[([^\]]+)\]\([^)]*\)/g,'$1').replace(/^\s{0,3}#{1,6}\s+/gm,'').replace(/(\*\*|__)(.+?)\1/g,'$2').replace(/`([^`]+)`/g,'$1');
@@ -348,19 +354,25 @@
     return null;
   }
   const kindLabels={deprecation:'Deprecated',migration:'Migration',breaking:'Breaking'};
+  const GROUP_SHOWN=6;
   function rollupBullet(item,label,verdict) {
     const states={applies:['applies','Applies to you'],might_apply:['might','Might apply'],does_not_apply:['no','Doesn’t apply to you']};
     const [cls,text]=verdict?(states[verdict.status]||states.applies):[];
     const badge=verdict?`<span class="applies-chip ${cls}" title="${h(verdict.reason||'')}">${h(text)}</span>`:'';
     const kind=item.kind&&kindLabels[item.kind]?`<span class="kind-chip">${h(kindLabels[item.kind])}</span>`:'';
     const why=verdict?.reason&&verdict.status!=='applies'?`<div class="applies-reason">${h(verdict.reason)}</div>`:'';
-    return `<li class="${verdict?.status==='does_not_apply'?'not-applicable':''}"><span>${h(item.text)}</span> ${kind}${badge}${item.source==='release'?`<span class="rollup-from">${h(item.release)}</span>`:''}<details class="cite"><summary aria-label="Show the source line">source</summary>${evidence(item.evidence,label)}</details>${why}</li>`;
+    const listed=item.listed?` <span class="listed">(${h(item.listed)} listed)</span>`:'';
+    return `<li class="${verdict?.status==='does_not_apply'?'not-applicable':''}"><span>${tidy(item.text)}</span>${listed} ${kind}${badge}${item.source==='release'?`<span class="rollup-from">${h(item.release)}</span>`:''}<details class="cite"><summary aria-label="Show the source line">source</summary>${evidence(item.evidence,label)}</details>${why}</li>`;
   }
   function groupsHtml(view,groups,itemsOf,more,withVerdicts) {
     return Object.entries(rollupGroups).map(([group,[sym,label]])=>{
       const items=itemsOf(group);if(!items.length)return '';
-      const extra=more?.[group]?`<li class="more-line">+${h(more[group])} more</li>`:'';
-      return `<div class="rollup-group ${h(group)}"><h3>${icon(sym)}${h(label)}</h3><ul>${items.map(item=>rollupBullet(item,item.source==='release'?`Release ${item.release}`:rollupSources[item.source],withVerdicts&&['action','security'].includes(group)?itemApplicability(view,item):null)).join('')}${extra}</ul></div>`;
+      const bullet=item=>rollupBullet(item,item.source==='release'?`Release ${item.release}`:rollupSources[item.source],withVerdicts&&['action','security'].includes(group)?itemApplicability(view,item):null);
+      // Long groups show their first few lines; the rest stay one tap away.
+      const shown=items.slice(0,GROUP_SHOWN),rest=items.slice(GROUP_SHOWN),hiddenCount=rest.length+(more?.[group]||0);
+      const extra=rest.length?`<details class="more-items"><summary>Show ${h(hiddenCount)} more</summary><ul>${rest.map(bullet).join('')}${more?.[group]?`<li class="more-line">+${h(more[group])} not listed</li>`:''}</ul></details>`
+        :(more?.[group]?`<p class="more-line">+${h(more[group])} more</p>`:'');
+      return `<div class="rollup-group ${h(group)}"><h3>${icon(sym)}${h(label)}<span class="group-count">${h(items.length+(more?.[group]||0))}</span></h3><ul>${shown.map(bullet).join('')}</ul>${extra}</div>`;
     }).join('');
   }
   function rollupPanel(view) {

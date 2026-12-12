@@ -367,3 +367,53 @@ def test_model_severity_needs_support_from_the_line_itself():
     assert bare.status != 'recommended_now' and 'critical' not in bare.reason
     for line in ('Fixes an unauthenticated RCE in the API.', 'CVSS 9.8 path traversal fixed', 'Authentication bypass fixed'):
         assert build_view(app(),[release('1.1.0',1,classification=SEC(severity='high',evidence=line))],Settings(),NOW).status == 'recommended_now'
+
+
+def test_reason_names_a_few_advisories_and_counts_the_rest():
+    notes = ' '.join(f'CVE-2026-{1000 + n}' for n in range(300))
+    r = release('1.1.0', 4, classification=SEC(evidence=notes)).model_copy(update={'notes': notes})
+    v = build_view(app(), [r], Settings(), NOW)
+    assert 'CVE-2026-1000, CVE-2026-1001, CVE-2026-1002, CVE-2026-1003 and 296 more advisories' in v.reason
+    assert len(v.reason) < 400
+
+
+def test_rolling_tag_estimates_the_installed_version_from_the_image_date():
+    # open-webui on :main: no version in the tag, image built 30 days ago, three releases since.
+    rolling = app(None, image='ghcr.io/open-webui/open-webui:main', image_created_at=NOW - timedelta(days=30),
+                  latest_version='1.3.0')
+    releases = [release('1.0.0', 40), release('1.1.0', 28), release('1.2.0', 20), release('1.3.0', 10),
+                release('1.4.0-rc1', 2, prerelease=True)]
+    v = build_view(rolling, releases, Settings(), NOW)
+    assert v.installed_estimate == '1.0.0' and v.app.installed_version is None
+    assert [r.version for r in v.pending] == ['1.1.0', '1.2.0', '1.3.0']
+    assert v.status != 'unknown' or 'estimated' in v.reason
+    assert v.reason.startswith('Installed version estimated as 1.0.0 from the image date (2026-09-27, rolling :main tag).')
+
+
+def test_release_published_just_after_the_image_build_counts_as_installed():
+    rolling = app(None, image='romm:latest', image_created_at=NOW - timedelta(days=10))
+    v = build_view(rolling, [release('2.0.0', 10 - 0.2), release('2.1.0', 3)], Settings(), NOW)
+    assert v.installed_estimate == '2.0.0' and [r.version for r in v.pending] == ['2.1.0']
+
+
+def test_no_estimate_for_versioned_latest_only_or_undated_images():
+    releases = [release('1.0.0', 40)]
+    assert build_view(app('1.0.0', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app(None, latest_only=True, image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app(None), releases, Settings(), NOW).installed_estimate is None
+    older = build_view(app(None, image_created_at=NOW - timedelta(days=90)), releases, Settings(), NOW)
+    assert older.installed_estimate is None and older.status == 'unknown'
+
+
+def test_floating_major_tag_estimates_within_its_own_line():
+    # wollomatic/socket-proxy:1 reported "installed 1 -> update to 1.14.0" although :1 already tracks 1.x.
+    floating = app('1', image='wollomatic/socket-proxy:1', image_created_at=NOW - timedelta(days=5), latest_version='2.0.0')
+    releases = [release('1.13.0', 30), release('1.14.0', 8), release('2.0.0', 4)]
+    v = build_view(floating, releases, Settings(), NOW)
+    assert v.installed_estimate == '1.14.0' and [r.version for r in v.pending] == ['2.0.0']
+    assert 'floating :1 tag' in v.reason
+    # Exact versions, HA versions and tags that are not the version are never treated as floating.
+    assert build_view(app('18.2', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None
+    ha = app('1.14', image='x:1.14', image_created_at=NOW).model_copy(update={'source': 'home_assistant'})
+    assert build_view(ha, releases, Settings(), NOW).installed_estimate is None
+    assert build_view(app('16', image='postgres:16', image_created_at=NOW), releases, Settings(), NOW).installed_estimate is None  # no 16.x upstream

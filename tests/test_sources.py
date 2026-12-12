@@ -882,3 +882,28 @@ async def test_codeberg_images_use_the_standard_registry_flow():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         response = await RegistryReader(client, min_interval=0).request('codeberg.org', 'forgejo/forgejo', 'tags/list?n=1000')
     assert response.json()['tags'] == ['9', '9.0.1'] and any('/v2/token' in c for c in calls)
+
+
+async def test_changelog_link_only_releases_get_commit_titles():
+    # floorplan3d-card / DroneMobile: the release body is only "**Full Changelog**: …compare/v0.4.0...v0.4.1".
+    from ripe.sources.collector import CachedHTTP, github_releases
+    calls = []
+    def handler(request):
+        url = str(request.url)
+        calls.append(url)
+        if '/compare/' in url:
+            return httpx.Response(200, json={'commits': [
+                {'commit': {'message': 'Fix camera angle on load'}},
+                {'commit': {'message': 'Merge pull request #12 from a/b\n\nAdd dark theme support'}},
+                {'commit': {'message': "Merge branch 'main' into dev"}},
+                {'commit': {'message': 'Fix camera angle on load'}},
+                {'commit': {'message': 'Co-authored-by: Someone <someone@example.com>'}}]})
+        return httpx.Response(200, json=[
+            {'id': 2, 'tag_name': 'v0.4.1', 'published_at': '2026-11-02T00:00:00Z', 'body': '**Full Changelog**: https://github.com/o/r/compare/v0.4.0...v0.4.1'},
+            {'id': 1, 'tag_name': 'v0.4.0', 'published_at': '2026-11-01T00:00:00Z', 'body': '**Full Changelog**: https://github.com/o/r/compare/v0.3.9...v0.4.0'}])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await github_releases(CachedHTTP(client), 'o/r', 'a', None, 'v0.4.0')
+    newest = next(r for r in releases if r.version == 'v0.4.1')
+    assert newest.notes.endswith('### Commits since v0.4.0\n- Fix camera angle on load\n- Add dark theme support')
+    assert next(r for r in releases if r.version == 'v0.4.0').notes.startswith('**Full Changelog**')  # installed: untouched
+    assert sum('/compare/' in c for c in calls) == 1

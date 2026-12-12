@@ -28,6 +28,8 @@ from .demo import seed_demo
 UNKNOWN_SPAN_CAP = 3
 ROLLBACK_PRIORITY = (9, 9)
 BACKLOG_COOLDOWN = 600
+TRANSIENT_RETRIES = 3
+MISSING_DAYS = 7
 
 
 def rollup_latest(app: AppRecord, pending: list[Release]) -> str | None:
@@ -146,12 +148,12 @@ class Coordinator:
         """Rollup and rollback are rebuilt from the stored labels on every read, so they can never go stale."""
         settings = settings or self.settings()
         app = view.app
-        installed = app.installed_version or app.installed_digest
+        installed = app.installed_version or view.installed_estimate or app.installed_digest
         shown = view.pending[-settings.analysis_cap:] if view.pending else []
         view.rollup = build_rollup(app, installed, rollup_latest(app, view.pending), shown,
                                    image_diff=app.detected.get('image_diff'), manifest_diff=app.detected.get('manifest_diff'),
                                    total=len(view.pending))
-        view.rollback = build_rollback(app.installed_version, rollback_window(view.history, settings))
+        view.rollback = build_rollback(app.installed_version or view.installed_estimate, rollback_window(view.history, settings))
         return view
 
     @staticmethod
@@ -396,11 +398,16 @@ class Coordinator:
                     if hidden(app, settings, by_id):
                         continue  # ignored, merged or stopped: no analysis, no model calls
                     app_releases = by_app.get(app.id, [])
+                    # Home Assistant only lists notes for its newest version: releases stored earlier stay in the span
+                    # and must be relabelled when the prompt changes, so they join the loop too.
+                    listed = {r.id for r in app_releases}
+                    app_releases = app_releases + [r for r in self.store.releases(app.id) if r.id not in listed and is_pending(r, app)]
                     # Same channel and latest-version ceiling as the dashboard span, so betas
                     # or releases above an authoritative latest don't use up the cap.
                     span = build_view(app, app_releases, settings)
                     shown = {r.id for r in span.pending}
-                    unknown_installed = parse_version(app.installed_version) is None
+                    # A rolling-tag image with an estimated version is analysed like a versioned one.
+                    unknown_installed = parse_version(app.installed_version) is None and span.installed_estimate is None
                     pending = newest_first([r for r in app_releases if is_pending(r, app) and (unknown_installed or r.id in shown)])
                     # An installed version that can't be ordered means the span is unknown: label only the newest few for context.
                     cap = min(settings.analysis_cap, UNKNOWN_SPAN_CAP) if unknown_installed else settings.analysis_cap
@@ -482,6 +489,13 @@ class Coordinator:
                             release.classification = None
                             called = True
                             release = await classify_release(release, app, settings, gemini_key=self.runtime.gemini_key,log_call=self.store.log_llm)
+                            failed = (release.classification or {}).get('status') != 'ok' and (release.classification or {}).get('error')
+                            tries = self.store.get('retry:' + key, 0)
+                            if failed and tries < TRANSIENT_RETRIES:
+                                # A dropped connection or a model still loading: try again after the short cooldown,
+                                # not at the next scheduled check hours later.
+                                self.store.set('retry:' + key, tries + 1)
+                                backlog += 1
                         self.store.set('classification:' + key, {'classification':release.classification,'classification_key':release.classification_key, 'model_disagreement':release.model_disagreement})
                     if background:
                         self.progress.background_done()
@@ -553,8 +567,16 @@ class Coordinator:
         # Mark a source failure as stale rather than silently deleting its
         # previous records; these visible errors prevent a fresh-data claim.
         current_ids = {a.id for a in apps}
+        failed_sources = {str(e.get('source')) for e in errors}
         for prior in self.store.apps():
             if prior.id not in current_ids:
+                missing = prior.detected.get('missing_since') or utcnow().isoformat()
+                gone_days = (utcnow() - datetime.fromisoformat(missing)).total_seconds() / 86400
+                # A removed container is forgotten after a week, but never while its source is failing.
+                if gone_days >= MISSING_DAYS and prior.source not in failed_sources:
+                    self.store.delete_app(prior.id)
+                    continue
+                prior.detected['missing_since'] = missing
                 prior.error = 'Not seen in the latest collection; source may be unavailable. Last known data shown.'
                 self.store.save_app(prior)
         self.store.set('last_poll', utcnow().isoformat())

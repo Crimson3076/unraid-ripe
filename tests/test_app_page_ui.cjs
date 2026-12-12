@@ -37,7 +37,7 @@ const base={app:{id:'docker:drone',name:'DroneMobile',source:'docker',installed_
  let dom=await render({...base,pending,history:[],no_notes:['2026.6.6','2026.7.2'],rollup,next_ripe_at:'2020-01-01T00:00:00Z'});
  let d=dom.window.document;
  assert.equal(d.querySelector('.rollup-card h2').textContent.trim(),'Since your version (2026.4.10)');
- assert.deepEqual([...d.querySelectorAll('.rollup-group h3')].map(x=>x.textContent),['What you need to do','New features','Under the hood'],'Empty groups are omitted');
+ assert.deepEqual([...d.querySelectorAll('.rollup-group h3')].map(x=>x.textContent.replace(/\d+$/,'')),['What you need to do','New features','Under the hood'],'Empty groups are omitted');
  const bullets=[...d.querySelectorAll('.rollup-group li')].map(x=>x.querySelector('span').textContent);
  assert.deepEqual(bullets,['Token storage moved.','New sensors and siren switches.','PHP changes from 8.2.1 to 8.3.0 in the container image.'],'Bullets whose quote is not in the cited release are not shown');
  assert(d.querySelector('.rollup-group li .quote').textContent.includes(TOKEN),'Every bullet shows its evidence');

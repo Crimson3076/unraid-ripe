@@ -265,22 +265,28 @@ A :ro socket mount alone does not make the Docker daemon's API read-only.
         image = item.get("Image", "")
         # Only OCI metadata and the autoprofile facts are retained; env values pass the
         # allowlist in ripe.autoprofile and inspect payloads are never stored.
-        installed = usable_version_label(labels.get("org.opencontainers.image.version"))
         host, repo, tag = parse_image(image)
+        label_source = github_repo(labels.get("org.opencontainers.image.source"))
+        # Labels inherited from a base image (Wizarr's image carries astral-sh/uv's) describe the base, not the app.
+        inherited = bool(label_source) and not related_repo(label_source, repo, name)
+        installed = None if inherited else usable_version_label(labels.get("org.opencontainers.image.version"))
         if not installed and tag not in ("latest", "stable", "main", "master", "edge", "develop") and not tag.startswith("sha256:"):
             installed = tag
         digests = info.get("RepoDigests") or []
         digest = next((d.rsplit("@", 1)[-1] for d in digests if "@sha256:" in d), None)
         evidence = {}
-        label_repo, template_repo = github_repo(labels.get("org.opencontainers.image.source")), tpl.get("repo")
-        upstream = previous.upstream_repo if previous and previous.upstream_repo else label_repo or template_repo
+        label_repo, template_repo = (None if inherited else label_source), tpl.get("repo")
+        carried = previous.upstream_repo if previous and previous.upstream_repo else None
+        if carried and inherited and carried.lower() == label_source.lower():
+            carried = None  # an earlier scan trusted the base image's label: drop it
+        upstream = carried or label_repo or template_repo
         # A repo carried over from the last scan is still automatic when it is what the label or template says;
         # otherwise a dead label repo would be treated as the user's own mapping and error on every check.
         if label_repo and upstream and upstream.lower() == label_repo.lower():
             evidence["upstream_repo"] = "OCI image source label"
         elif template_repo and upstream and upstream.lower() == template_repo.lower():
             evidence["upstream_repo"] = "Unraid template Project/Support link"
-        if not (previous and previous.upstream_repo) and repo.startswith("linuxserver/") and repo.split("/", 1)[1] in LINUXSERVER_UPSTREAM:
+        if not carried and repo.startswith("linuxserver/") and repo.split("/", 1)[1] in LINUXSERVER_UPSTREAM:
             upstream = LINUXSERVER_UPSTREAM[repo.split("/", 1)[1]]
             evidence["upstream_repo"] = "known mapping for the linuxserver image (the image repo is only a wrapper)"
         profile = inferred_profile(name + " " + repo)
@@ -292,11 +298,26 @@ A :ro socket mount alone does not make the Docker daemon's API read-only.
             web_url = safe_url(web_url)
         self.facts[key] = read_facts(item, info, inspect)
         detected = {"ports":ports, "revision": str(labels.get("org.opencontainers.image.revision", ""))[:80], "registry": host, "tag": tag, "profile_evidence": evidence}
-        if source := github_repo(labels.get("org.opencontainers.image.source")):
-            detected["image_source"] = source
+        if label_source:
+            detected["image_source"] = label_source
+        if inherited:
+            detected["inherited_label"] = label_source
         if upstream and evidence.get("upstream_repo"):
             detected["upstream_auto"] = True
         return (AppRecord(id=key, name=name, source="docker", installed_version=installed, image=image, installed_digest=digest, image_created_at=date(info.get("Created")), upstream_repo=upstream, icon=tpl.get("icon"), web_url=web_url, profile=profile, detected=detected, state=str(item.get("State") or "").lower() or None))
+
+
+_GENERIC = {"docker", "image", "images", "app", "apps", "server", "service", "web", "container", "containers", "base",
+            "official", "library", "ghcr", "hub", "the", "and"}
+
+
+def related_repo(repo: str, image_repo: str, name: str) -> bool:
+    """Does a label's GitHub repo plausibly belong to this image? Shares a meaningful name token with the
+    image path or container name (open-webui/open-webui, n8n-io/n8n, ich777/docker-jdownloader2)."""
+    def tokens(text: str) -> set[str]:
+        return {t for t in re.split(r"[^a-z0-9]+", text.lower()) if len(t) >= 3 and t not in _GENERIC}
+    have, want = tokens(repo), tokens(image_repo) | tokens(name)
+    return bool(have & want) or any(a in b or b in a for a in have for b in want if len(a) >= 4 and len(b) >= 4)
 
 
 def parse_image(image: str) -> tuple[str, str, str]:
@@ -702,7 +723,45 @@ async def github_releases(http: CachedHTTP, repo: str, app_id: str, token: str |
         known = [k for r in releases if (k := version_parts(r.version))]
         if known and not (target and min(known) < target):
             raise SourceError("GitHub: release history exceeded 1000 records; narrow repository mapping or inspect manually")
-    return releases
+    return await with_commit_notes(http, repo, releases, installed_version, headers)
+
+
+COMMIT_NOTES_PER_APP = 10
+COMMIT_LINES = 60
+COMPARE_TTL = 30 * 86400  # tags do not move, so a comparison between two tags does not change
+
+
+def _commit_title(message: str) -> str | None:
+    lines = [line.strip() for line in str(message or "").splitlines() if line.strip()]
+    if not lines or lines[0].startswith("Merge branch") or lines[0].startswith("Merge remote-tracking"):
+        return None
+    # "Merge pull request #12 from user/branch" carries the PR title on a later line.
+    title = lines[1] if lines[0].startswith("Merge pull request") and len(lines) > 1 else lines[0]
+    return None if CREDENTIAL_LINE.search(title) else title[:200]
+
+
+async def with_commit_notes(http: CachedHTTP, repo: str, releases: list[Release], installed_version: str | None,
+                            headers: dict) -> list[Release]:
+    """Releases whose notes are only a "Full Changelog" link get the commit titles between the previous tag and
+    theirs, so they can be judged. Best effort: any failure leaves the notes as they were."""
+    from ripe.analysis_queue import trivial_notes
+    ordered = sorted((r for r in releases if parse_version(r.version) is not None), key=lambda r: parse_version(r.version))
+    previous = {r.id: ordered[i - 1].version for i, r in enumerate(ordered) if i}
+    newer = [r for r in reversed(ordered) if trivial_notes(r.notes) and r.id in previous
+             and (parse_version(installed_version) is None or compare_versions(r.version, installed_version) == 1)]
+    updated: dict[str, str] = {}
+    for release in newer[:COMMIT_NOTES_PER_APP]:
+        base = previous[release.id]
+        try:
+            data = await http.get(f"https://api.github.com/repos/{repo}/compare/{quote(base, safe='')}...{quote(release.version, safe='')}",
+                                  headers=headers, ttl=COMPARE_TTL, source="GitHub")
+            titles = list(dict.fromkeys(t for c in (data.get("commits") or [])[-COMMIT_LINES:]
+                                        if isinstance(c, dict) and (t := _commit_title((c.get("commit") or {}).get("message")))))
+        except (SourceError, *PARSE_ERRORS):
+            continue
+        if titles:
+            updated[release.id] = (release.notes.rstrip() + f"\n\n### Commits since {base}\n" + "\n".join("- " + t for t in titles)).lstrip()
+    return [r.model_copy(update={"notes": updated[r.id]}) if r.id in updated else r for r in releases]
 
 
 # Best effort: lines that look like they carry credentials never leave the collector (URLs, user:pass@host,
