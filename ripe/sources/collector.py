@@ -897,6 +897,31 @@ def ha_section(attr: JSON, title: str) -> str | None:
     return None
 
 
+CONTAINER_ENTITY = re.compile(r"(?:ha:)?update\.(?P<server>.+?)_container_(?P<slug>.+?)_update(?:_\d+)?")
+
+
+def container_entity(entity_id: str) -> tuple[str, str] | None:
+    """(server, container slug) of the Unraid integration's per-container update entities."""
+    match = CONTAINER_ENTITY.fullmatch(entity_id)
+    return (match["server"], match["slug"]) if match else None
+
+
+def merge_container_entities(apps: list[AppRecord]) -> None:
+    """Fold Home Assistant's copy of a container into the Docker app Ripe already reads directly.
+
+    Several servers can report containers, but Ripe reads one Docker host: only the server whose containers match
+    that host best is folded, so an app of the same name on another server keeps its own entry.
+    """
+    docker = {re.sub(r"[^a-z0-9]+", "_", a.name.lower()).strip("_"): a for a in apps if a.source == "docker"}
+    servers: dict[str, list[tuple[AppRecord, AppRecord]]] = {}
+    for app in apps:
+        found = container_entity(app.id) if app.source == "home_assistant" else None
+        if found and found[1] in docker:
+            servers.setdefault(found[0], []).append((app, docker[found[1]]))
+    for app, target in max(servers.values(), key=len, default=[]):
+        app.merged_into = target.id
+
+
 def merge_ha_duplicates(apps: list[AppRecord]) -> None:
     """Fold update entities that track the same repository into one; devices keep their own entry.
 
@@ -904,7 +929,7 @@ def merge_ha_duplicates(apps: list[AppRecord]) -> None:
     monorepo shared by different add-ons or cards keeps one entry each. Entities left with the same name get their entity id appended.
     """
     survivors: dict[tuple, AppRecord] = {}
-    for app in sorted((a for a in apps if a.source == "home_assistant" and a.section != "firmware" and a.upstream_repo), key=lambda a: (a.update_available is not True, a.id)):
+    for app in sorted((a for a in apps if a.source == "home_assistant" and not a.merged_into and a.section != "firmware" and a.upstream_repo), key=lambda a: (a.update_available is not True, a.id)):
         first = survivors.setdefault((app.upstream_repo.lower(), app.installed_version, app.latest_version), app)
         if first is not app:
             app.merged_into = first.id
@@ -1046,6 +1071,7 @@ async def collect(settings: Settings, *, github_token: str | None = None, ha_tok
             unraid.error = "Unraid release notes: parse error"
             error("unraid", unraid.error)
         apps.append(unraid)
+        merge_container_entities(apps)
         merge_ha_duplicates(apps)
         for app in apps:
             if previous := existing.get(app.id):

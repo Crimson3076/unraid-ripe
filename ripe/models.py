@@ -129,8 +129,8 @@ def stopped(app: AppRecord) -> bool:
 
 
 def hidden(app: AppRecord, settings: Settings, apps: dict[str, AppRecord]) -> bool:
-    """Not polled, not analysed and not listed: ignored, merged, stopped (unless included), or a sidecar of such an app."""
-    if app.ignored or app.merged_into or (stopped(app) and not settings.include_stopped):
+    """Not polled, not analysed and not listed: ignored, merged, removed, stopped (unless included), or a sidecar of such an app."""
+    if app.ignored or app.merged_into or app.detected.get("removed") or (stopped(app) and not settings.include_stopped):
         return True
     parent = apps.get(app.parent_id) if app.parent_id else None
-    return bool(parent and (parent.ignored or parent.merged_into or (stopped(parent) and not settings.include_stopped)))
+    return bool(parent and (parent.ignored or parent.merged_into or parent.detected.get("removed") or (stopped(parent) and not settings.include_stopped)))
