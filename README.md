@@ -231,6 +231,14 @@ Tests cover version ordering, patch ripeness, soak resets, security targets, rea
 
 Stage 1 contains no guided-update, backup, rollback, chat or auto-update machinery.
 
+## Plain-English summaries
+
+After labelling, Ripe makes one local model call per app that rewords everything since your version as a short summary:
+before you update, security problems fixed, what was added, what was fixed and what changed. Each sentence must cite the
+release lines it came from, and is dropped if it contains a number or setting those lines lack. The original lines stay
+under "Full list in the developers' words". Summaries are cached until the changes or the model change, always use the
+local model, and are skipped when it is unavailable; the labelled lines are shown instead.
+
 ## Automatic app profiles
 
 On every scan Ripe fills in each untouched app profile from what Docker already exposes (GET-only): upstream repo

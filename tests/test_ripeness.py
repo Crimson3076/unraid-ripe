@@ -105,7 +105,7 @@ def test_major_database_and_prerelease_hard_signals():
     v=build_view(AppRecord(id='a',name='Postgres',source='docker',image='postgres:16',installed_version='15.0.0',latest_version='16.0.0rc1'),
                  [release('16.0.0rc1',30,prerelease=True)],Settings(),NOW)
     assert v.status == 'read_first'
-    assert 'Database image major version change' in v.hard_signals
+    assert 'Database version jump: may need a data upgrade' in v.hard_signals
     assert 'Pending span includes a pre-release' in v.hard_signals
     assert v.recommended_version is None
 

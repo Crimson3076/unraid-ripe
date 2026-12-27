@@ -23,6 +23,10 @@ _ADVISORY = re.compile(r"\b(?:CVE-\d{4}-\d{4,}|GHSA(?:-[23456789cfghjmpqrvwx]{4}
 _URGENT_SEVERITY = ("high", "critical")
 _DATABASE = re.compile(r"(?:^|[\W_])(?:mariadb|mysql|postgres(?:ql)?|redis|mongo(?:db)?)(?:$|[\W_])", re.I)
 
+# Shown as badges, and checked by the "read first" rule below.
+MAJOR_JUMP = "Big version jump"
+DATABASE_JUMP = "Database version jump: may need a data upgrade"
+
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
@@ -253,7 +257,7 @@ def build_view(app: AppRecord, releases: list[Release], settings: Settings,
     if view.status not in ("recommended_now", "read_first"):
         view.status, view.status_label = "unknown", "Unknown"
         view.recommended_version = None
-        view.reason = "Source unavailable; last known data shown. Freshness and the current soak cannot be verified."
+        view.reason = "This source could not be reached. Showing the last known data."
         if app.detected.get("invalid_mapping"):
             view.reason = "Mapping needs attention: the upstream repository was not found. Choose a repository in the app profile."
     else:
@@ -295,9 +299,9 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
     if any(r.prerelease or (parse_version(r.version) and parse_version(r.version).is_prerelease) for r in pending):
         signals.append("Pending span includes a pre-release")
     if semver_major_bump(app.installed_version, latest):
-        signals.append("Semver major version change")
+        signals.append(MAJOR_JUMP)
         if _DATABASE.search(f"{app.name} {app.image or ''}"):
-            signals.append("Database image major version change")
+            signals.append(DATABASE_JUMP)
     newest_known, installed_parts = version_parts(ordered[-1].version) if ordered else None, version_parts(app.installed_version)
     if (app.upstream_repo and newest_known and installed_parts and newest_known[0] < installed_parts[0]
             and installed_parts[0] < 1900 and newest_known[0] < 1900):
@@ -354,12 +358,12 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
     unknown = latest_missing or any(not r.notes.strip() or not _classification(r) for r in pending)
     if security:
         view.status, view.status_label = "recommended_now", "Recommended now"
-        view.reason = f"Applicable security fix{_security_detail(security)}: {target.version if target else last_fix[0].version} is the earliest target containing all known applicable fixes. Your approval is still required."
+        view.reason = f"Fixes a security problem that affects you{_security_detail(security)}. {target.version if target else last_fix[0].version} is the first version with every known fix. Nothing is installed until you do it."
         if applicable_break:
             view.reason += " Read the applicable breaking or migration steps first."
-    elif applicable_break or attention or any(s in signals for s in ("Semver major version change", "Database image major version change", "Pending span includes a pre-release")):
+    elif applicable_break or attention or any(s in signals for s in (MAJOR_JUMP, DATABASE_JUMP, "Pending span includes a pre-release")):
         view.status, view.status_label = "read_first", "Read first"
-        view.reason = "Review the applicable breaking/migration items and hard signals before deciding." if applicable_break or signals else ""
+        view.reason = "Ready, but something may need your attention first. Read the steps below before updating." if applicable_break or signals else ""
     elif unknown:
         queued = any(r.notes.strip() and r.classification is None for r in pending)
         if queued and not latest_missing:
@@ -369,7 +373,7 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
                        "Release classification or changelog is unavailable; no safety conclusion can be made.")
     elif target:
         view.status, view.status_label = "ripe", "Ripe"
-        view.reason = f"{target.version} completed its soak without an intervening release."
+        view.reason = f"{target.version} has been out long enough, with no newer release replacing it."
         if target.version != newest.version and days_left is not None:
             view.reason += f" Newest {newest.version} still needs {days_left} days."
     elif deadline is not None:
@@ -379,7 +383,7 @@ def _build_view(app: AppRecord, releases: list[Release], settings: Settings,
         if any((d := soak_deadline(r, releases, settings, app.profile.tier)) and d <= now for r in pending[:-1]):
             view.reason += " Earlier releases were superseded before completing their soak; the clock restarted."
     else:
-        view.reason = "Publication date is unknown, so a soak countdown cannot be calculated."
+        view.reason = "The release date is unknown, so Ripe cannot count down the waiting time."
     if attention:
         view.reason = (view.reason + " " + _review_reason(pending)).strip()
     return view
@@ -415,7 +419,7 @@ def _latest_only_view(view: AppView, settings: Settings, now: datetime) -> AppVi
     if security:
         view.status, view.status_label = "recommended_now", "Recommended now"
         view.recommended_version = "latest"
-        view.reason += f" Applicable security fix{_security_detail(ready)} in the pending changelog: review latest now; a version-specific image target is unavailable. Your approval is still required."
+        view.reason += f" Security fix that affects you{_security_detail(ready)} in the pending changelog: review latest now; a version-specific image target is unavailable. Your approval is still required."
         if breaking:
             view.reason += " Read the applicable breaking or migration steps first."
     elif breaking or attention:

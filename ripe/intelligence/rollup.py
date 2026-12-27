@@ -19,6 +19,7 @@ LIMITS = {'fixes': 40, 'under_the_hood': 15}
 MANIFEST_SHOWN = 5
 SOURCE = 'labels-v1'
 Groups = dict[str, list[dict]]
+_COMMIT = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 # The version must start with a digit: "type": "module" and "test": "jest" are not dependencies.
 _PIN = re.compile(r'^\s*"?(@?[\w.\-/]+)"?\s*(?:[:=]=?|[<>~^!]=?|@)\s*"?[\^~>=<v]*(\d[\w.\-+]*)"?,?\s*$')
 _GO_PIN = re.compile(r'^\s*([\w.\-]+\.[\w.\-/]+)\s+(v\d[\w.\-+]*)(?:\s*//.*)?$')
@@ -34,6 +35,8 @@ def image_items(diff: list[dict] | None) -> list[dict]:
     for change in diff or []:
         before, after = change.get('installed'), change.get('latest')
         if before and after:
+            if _COMMIT.fullmatch(str(before)) and _COMMIT.fullmatch(str(after)):
+                continue  # two build ids say nothing to a reader
             text = f"{change['name']} changes from {before} to {after} in the container image."
         elif after:
             text = f"{change['name']} {after} is newly set in the container image."
@@ -120,6 +123,8 @@ def headline(groups: Groups, installed: str | None, missing: int) -> str:
     """One line: the first thing to do (with how many more), else the most important group's first item."""
     for group in GROUPS:
         items = groups.get(group) or []
+        if items and group == 'under_the_hood':
+            return 'Behind-the-scenes updates only. Nothing you should notice.'
         if items:
             extra = f' (+{len(items) - 1} more)' if len(items) > 1 else ''
             return f"{LABELS[group]}: {items[0]['text']}{extra}"

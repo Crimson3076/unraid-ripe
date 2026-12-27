@@ -97,3 +97,6 @@ html[data-theme=dark]{color-scheme:dark;--bg:#191d1a;--panel:#222823;--panel-sof
 .advanced{margin-top:20px}.advanced>summary{cursor:pointer;color:var(--muted);font-size:12px}.advanced[open]>summary{margin-bottom:16px}
 @media(max-width:950px){.app-list .app-card{grid-template-columns:minmax(0,1fr) auto}.app-list .card-reason,.row-extra{grid-column:1/-1}}
 @media(max-width:480px){.app-list .app-card{padding:10px 12px;gap:4px 10px}.app-list .version-line{max-width:42vw;justify-content:flex-end}.app-list .version-line .muted{display:none}.app-list .card-reason{-webkit-line-clamp:1}}
+.plain-headline{font-size:14px;line-height:1.6;margin-bottom:6px}
+.full-list{margin-top:18px;border-top:1px solid var(--line);padding-top:12px}.full-list>summary{cursor:pointer;color:var(--muted);font-size:12px}
+.rollup-card>.more-line{margin-top:12px;font-size:11px;color:var(--muted)}
