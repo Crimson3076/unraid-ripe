@@ -78,12 +78,15 @@
     if(view.status==='up_to_date'||!latest||latest===(app.installed_version||view.installed_estimate))return `<div class="version-line"><span>${h(installed)}</span></div>`;
     return `<div class="version-line"><span>${h(installed)}</span><span class="version-arrow" aria-label="to">→</span><strong class="target-value">${h(target)}</strong>${target!==latest?`<span class="muted">· latest ${h(latest)}</span>`:''}</div>`;
   }
+  // Some projects start every changelog line with the commit hash; it says nothing to a reader.
+  function withoutHash(value) {return String(value??'').replace(/(^|: )[0-9a-f]{40}:?\s+/g,'$1');}
   function appCard(view,compact=false) {
     const app=view.app;const quotes=view.tag_quotes||{};
     const behind=view.releases_behind?` · ${h(view.releases_behind)} ${view.releases_behind===1?'release':'releases'} behind`:'';
     const latestOnly=app.latest_only?`<div class="hard-signal">${icon('box')}Latest only · ${app.image_changed_at?'image changed '+h(date(app.image_changed_at)):'no versioned target available'}</div>`:'';
     const mapping=needsMapping(app)?`<div class="mapping-hint" role="link" tabindex="0" data-href="/apps/${encodeURIComponent(app.id)}#profile">${icon('help')}No release notes source. Choose a GitHub repo in the app profile.</div>`:'';
-    return `<a class="app-card${compact?' compact':''}" href="/apps/${encodeURIComponent(app.id)}"><div class="app-card-top">${avatar(app)}<div class="app-card-title"><h3>${h(app.name)}</h3><div class="app-source">${h(sources[app.source]||app.source)}${behind}</div></div>${chip(view.status,statusLabel(view))}</div>${versionLine(view)}<p class="card-reason">${h(view.rollup?.headline || view.reason || app.error || 'Open the release notes for details.')}</p>${compact?'':latestOnly+(view.hard_signals?.length?hardSignals(view.hard_signals.slice(0,2)):'')}${mapping}${compact||!tagChips(view.tags,quotes)?'':`<div class="tag-list">${tagChips(view.tags,quotes)}</div>`}${sidecarList(view)}</a>`;
+    const extra=latestOnly+hardSignals((view.hard_signals||[]).slice(0,2))+tagChips(view.tags,quotes)+mapping;
+    return `<a class="app-card${compact?' compact':''}" href="/apps/${encodeURIComponent(app.id)}"><div class="app-card-top">${avatar(app)}<div class="app-card-title"><h3>${h(app.name)}</h3><div class="app-source">${h(sources[app.source]||app.source)}${behind}</div></div>${chip(view.status,statusLabel(view))}</div>${versionLine(view)}<p class="card-reason">${h(withoutHash(view.rollup?.headline || view.reason || app.error || 'Open the release notes for details.').replace(/`/g,''))}</p>${compact?mapping:(extra?`<div class="row-extra">${extra}</div>`:'')}${sidecarList(view)}</a>`;
   }
   function sidecarList(view) {
     const side=view.sidecars||[];if(!side.length)return '';
@@ -118,9 +121,11 @@
     }catch(e){errorAt(page==='app'?'#detail-error':'#dashboard-error',e);button.disabled=false;}
   }
   const ignoreClick=e=>{const button=e.target.closest?.('[data-ignore],[data-undo]');if(!button)return;e.preventDefault();e.stopPropagation();void changeIgnore(button);};
-  const queueOrder={recommended_now:0,read_first:1,ripe:2};
-  const filterOf={all:()=>true,attention:v=>['recommended_now','read_first'].includes(v.status),needs_mapping:v=>needsMapping(v.app)};
-  const matches=(v,key)=>(filterOf[key]||(x=>x.status===key))(v);
+  // What needs a decision, most urgent first. The first group is open; long later ones start collapsed.
+  const queue=[['recommended_now','Security fixes, update now'],['read_first','Ready, but read the notes first'],['ripe','Ready to update']];
+  const QUEUE_OPEN=8;
+  const filterOf={all:()=>true,needs_mapping:v=>needsMapping(v.app)};
+  const matches=(v,key)=>filterOf[key](v);
   function renderGroups() {
     if(!dashboardData)return;
     const all=dashboardData.apps||[];
@@ -128,24 +133,26 @@
     $('#empty-state').hidden=all.length!==0||(dashboardData.ignored||[]).length!==0;
     $$('[data-count]').forEach(el=>{const n=all.filter(v=>matches(v,el.dataset.count)).length;el.textContent=n?String(n):'';});
     const grid=(values,compact)=>`<div class="app-grid${compact?' compact-grid':''}">${values.map(v=>appCard(v,compact)).join('')}</div>`;
+    const list=(values,status=false)=>`<div class="app-list${status?' show-status':''}">${values.map(v=>appCard(v)).join('')}</div>`;
+    const openOr=(key,fallback)=>appSearch?true:sectionOpen[key]??fallback;
     const main=filtered.filter(v=>!v.app.section);
     let body;
     if(filter==='all'){
       // One ordered queue of what needs a decision, then everything that can wait, collapsed.
-      const act=main.filter(v=>v.status in queueOrder).sort((a,b)=>queueOrder[a.status]-queueOrder[b.status]);
+      const act=queue.map(([status,title])=>[status,title,main.filter(v=>v.status===status)]).filter(([,,values])=>values.length);
       const waiting=main.filter(v=>v.status==='waiting').sort((a,b)=>(a.days_remaining??999)-(b.days_remaining??999));
       const unknown=main.filter(v=>v.status==='unknown'),current=main.filter(v=>v.status==='up_to_date');
-      body=(act.length?`<section class="queue-group"><h3 class="tier-heading">${icon('alert')}Needs you<span class="count-pill">${act.length}</span></h3>${grid(act,false)}</section>`
+      body=(act.length?act.map(([status,title,values],i)=>collapsible(status,title,values.length,list(values),openOr(status,i===0||values.length<=QUEUE_OPEN))).join('')
         :(main.length?`<div class="all-clear">${icon('check')}<div><strong>Nothing needs you right now.</strong><span class="muted">${waiting.length?`${waiting.length} still ripening.`:'Everything is current.'}</span></div></div>`:''))
-        +(waiting.length?collapsible('waiting','Still ripening',waiting.length,grid(waiting,true),sectionOpen.waiting??waiting.length<=6):'')
-        +(unknown.length?collapsible('unknown','Can’t tell yet',unknown.length,grid(unknown,true),sectionOpen.unknown??false):'')
-        +(current.length?collapsible('current','Up to date',current.length,grid(current,true),sectionOpen.current??false):'');
+        +(waiting.length?collapsible('waiting','Still ripening',waiting.length,grid(waiting,true),openOr('waiting',waiting.length<=6)):'')
+        +(unknown.length?collapsible('unknown','Can’t tell yet',unknown.length,grid(unknown,true),openOr('unknown',false)):'')
+        +(current.length?collapsible('current','Up to date',current.length,grid(current,true),openOr('current',false)):'');
     } else {
-      body=main.length?grid(main,false):'';
+      body=main.length?list(main,true):'';
     }
     const extra=Object.entries(sectionInfo).map(([key,info])=>{
       const values=filtered.filter(v=>v.app.section===key);
-      return values.length?collapsible(key,info.name,values.length,grid(values,true),sectionOpen[key]??values.some(attention)):'';
+      return values.length?collapsible(key,info.name,values.length,grid(values,true),openOr(key,values.length<=QUEUE_OPEN&&values.some(attention))):'';
     }).join('')+(filter==='all'?ignoredPanel(dashboardData.ignored||[]):'');
     $('#app-groups').innerHTML=(body+extra)|| (all.length?'<div class="no-results">No applications match this view. Try another filter or search.</div>':'');
     $$('[data-filter]').forEach(b=>{b.classList.toggle('active',b.dataset.filter===filter);b.setAttribute('aria-pressed',String(b.dataset.filter===filter));});
@@ -277,7 +284,7 @@
     document.addEventListener('ripe:poll-finished',()=>loadDashboard(true));
     $$('[data-filter]').forEach(button=>button.addEventListener('click',()=>{filter=button.dataset.filter;renderGroups();}));
     const openHint=e=>{const hint=e.target.closest?.('.mapping-hint');if(!hint||(e.type==='keydown'&&e.key!=='Enter')||(e.type==='auxclick'&&e.button!==1))return;e.preventDefault();e.stopPropagation();if(e.ctrlKey||e.metaKey||e.shiftKey||e.type==='auxclick')window.open(hint.dataset.href,'_blank','noopener');else location.href=hint.dataset.href;};
-    $('#app-groups').addEventListener('toggle',e=>{const key=e.target.dataset?.section;if(key)sectionOpen[key]=e.target.open;},true);
+    $('#app-groups').addEventListener('toggle',e=>{const key=e.target.dataset?.section;if(key&&!appSearch)sectionOpen[key]=e.target.open;},true);
     $('#app-groups').addEventListener('click',ignoreClick);
     $('#app-groups').addEventListener('click',openHint);$('#app-groups').addEventListener('auxclick',openHint);$('#app-groups').addEventListener('keydown',openHint);
     $('#app-search').addEventListener('input',e=>{appSearch=e.target.value.toLowerCase().trim();renderGroups();});
@@ -290,7 +297,7 @@
   function hasEvidence(quote, notes) {const q=normalized(quote);return q.length>0&&normalized(notes).includes(q);}
   function tidy(value) {
     // A changelog line as plain reading text: markdown links, reference links and emphasis removed, code kept as code.
-    return h(String(value??'')).replace(/\[([^\]]+)\]\[[^\]]*\]/g,'$1').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+    return h(withoutHash(value)).replace(/\[([^\]]+)\]\[[^\]]*\]/g,'$1').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
       .replace(/(\*\*|__)(.+?)\1/g,'$2').replace(/`([^`]+)`/g,'<code>$1</code>');
   }
   function plainMarkdown(value) {
@@ -552,6 +559,8 @@
     void initHomeAssistant();void initApiCredential('github');void initApiCredential('gemini');initIconCopy();
     let settings;
     try{settings=await api('/api/settings');zone=settings.timezone||zone;demoContext(settings.demo_mode);if(settings.demo_mode){$('#test-notification').disabled=true;$('#test-notification').title='Demo mode never sends notifications';$('#settings-form').insertAdjacentHTML('beforebegin','<div class="demo-banner">'+icon('flask')+'Demo preferences are isolated from your live settings. Leave the demo from Overview to configure your homelab.</div>');}setForm($('#settings-form'),settings);$('#settings-form').hidden=false;$('#settings-loading').hidden=true;text('#footer-timezone',`Ripe · ${zone}`);}catch(error){$('#settings-loading').hidden=true;errorAt('#settings-error',error);return;}
+    // A closed section must not hide the field that stops the form from saving.
+    $('#settings-form').addEventListener('invalid',e=>{const box=e.target.closest('details');if(box)box.open=true;},true);
     $('#browser-timezone').onclick=()=>{$('#settings-form').elements.timezone.value=Intl.DateTimeFormat().resolvedOptions().timeZone;};
     $('#settings-form').onsubmit=async e=>{
       e.preventDefault();const form=e.currentTarget;const data=new FormData(form);const button=$('button[type=submit]',form);button.disabled=true;clearError('#settings-error');

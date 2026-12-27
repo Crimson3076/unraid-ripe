@@ -14,6 +14,7 @@ from .autoprofile import AUTO_FIELDS, merge_profile
 from .store import Store
 from .progress import PollProgress
 from .sources import collect
+from .sources.collector import container_entity
 from .intelligence import (classify_release, analyze_app_applicability, sanitize_profile, classification_key,
                            prompt_digest, build_rollup, build_rollback)
 from .intelligence.evidence import conservative_applicability
@@ -577,6 +578,12 @@ class Coordinator:
                     self.store.delete_app(prior.id)
                     continue
                 prior.detected['missing_since'] = missing
+                # Docker answered and the container is not there: it was removed, so it must not ask for an update.
+                # Other sources can drop an entry for a moment (Home Assistant restarting), so those stay visible.
+                if prior.source not in failed_sources and prior.id not in failed_sources and (prior.source == 'docker' or container_entity(prior.id)):
+                    prior.detected['removed'] = True
+                else:
+                    prior.detected.pop('removed', None)
                 prior.error = 'Not seen in the latest collection; source may be unavailable. Last known data shown.'
                 self.store.save_app(prior)
         self.store.set('last_poll', utcnow().isoformat())

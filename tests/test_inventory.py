@@ -10,7 +10,7 @@ from ripe.config import Runtime
 from ripe.models import AppRecord, Release, Settings, hidden, utcnow
 from ripe.service import Coordinator
 from ripe.sources import collector
-from ripe.sources.collector import ha_records, merge_ha_duplicates
+from ripe.sources.collector import ha_records, merge_container_entities, merge_ha_duplicates
 
 
 def container(name, image, **facts):
@@ -286,4 +286,43 @@ def test_sidecar_promotion_replaces_the_parents_recommended_version(tmp_path):
                   applicability=[{"kind": "security", "index": 0, "status": "applies", "evidence": "e", "profile_evidence": "p", "verified": True}]))
     card = manager.dashboard()["apps"][0]
     assert card["status"] == "recommended_now" and card["recommended_version"] != "1.1.0"
+    manager.close()
+
+
+# --- Home Assistant's copies of Docker containers ------------------------------------------------
+
+def test_container_entities_fold_into_the_docker_app():
+    states = [ha_state("update.rack_node2_container_adguardhome_sync_update", "AdGuardHome-Sync", "latest", "v2"),
+              ha_state("update.rack_node2_container_radarr_update_2", "radarr", "latest", "v7"),
+              ha_state("update.other_container_radarr_update", "radarr", "latest", "v7"),
+              ha_state("update.rack_node2_container_elsewhere_update", "elsewhere", "1", "2"),
+              ha_state("update.radarr_card", "radarr", "1", "2")]
+    apps, _ = ha_records(states, {}, {})
+    docker = [AppRecord(id="docker:" + n, name=n, source="docker") for n in ("AdGuardHome-Sync", "radarr")]
+    merge_container_entities([*apps, *docker])
+    assert {a.id: a.merged_into for a in apps} == {
+        "ha:update.rack_node2_container_adguardhome_sync_update": "docker:AdGuardHome-Sync",
+        "ha:update.rack_node2_container_radarr_update_2": "docker:radarr",
+        "ha:update.other_container_radarr_update": None,  # the same name on another server is another app
+        "ha:update.rack_node2_container_elsewhere_update": None,
+        "ha:update.radarr_card": None}
+
+
+def test_merge_without_docker_leaves_home_assistant_entries():
+    apps, _ = ha_records([ha_state("update.n_container_radarr_update", "radarr", "1", "2")], {}, {})
+    merge_container_entities(apps)
+    assert apps[0].merged_into is None
+
+
+def test_removed_containers_leave_the_overview_only_when_docker_answered(tmp_path):
+    manager = make(tmp_path)
+    for app_id, source in (("docker:gone", "docker"), ("ha:update.n_container_gone_update", "home_assistant"), ("ha:update.core", "home_assistant")):
+        add(manager, app_id, source=source, installed_version="1", latest_version="2")
+    shown = lambda: {a["app"]["id"] for a in manager.dashboard()["apps"]}
+    manager.record_collection([], [{"source": "docker", "message": "socket down"}, {"source": "home_assistant", "message": "down"}])
+    assert len(shown()) == 3  # sources failing: last known data stays
+    manager.record_collection([], [])
+    assert shown() == {"ha:update.core"}
+    manager.record_collection([], [{"source": "docker", "message": "socket down"}])
+    assert "docker:gone" in shown()
     manager.close()
