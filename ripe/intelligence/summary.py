@@ -30,8 +30,10 @@ MAX_TEXT = 400
 _HASH = re.compile(r'\b[0-9a-f]{40}\b:?\s*')
 _LINK = re.compile(r'!?\[([^\]]{0,300})\]\([^)\s]{0,500}\)')
 _URL = re.compile(r'<?https?://[^\s>)]{1,500}>?')
-_CREDIT = re.compile(r'\s*\(?(?:thanks |by )@[\w\-\[\]]{1,60}(?: in\b)?\)?', re.I)
-_REFS = re.compile(r'\s*[\[(](?:\s*(?:PR\s*)?#?[0-9a-f]{0,40},?){1,6}\s*[\])]')
+# These three run on text whose whitespace is already collapsed, so a single optional space is enough.
+_CREDIT = re.compile(r' ?\(?(?:thanks |by )@[\w\-\[\]]{1,60}(?: in\b)?\)?', re.I)
+_BRACKETS = re.compile(r' ?[\[(]([^\[\]()]{0,300})[\])]')
+_REF = re.compile(r'(?:PR ?)?#?[0-9a-f]{0,40}')
 # Anything a reader could act on literally: numbers, versions, SETTING_NAMES, `code`, paths.
 _LITERAL = re.compile(r'`[^`]+`|\b[\w.\-/]*\d[\w.\-/]*|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b')
 
@@ -52,12 +54,18 @@ class SummaryAnswer(BaseModel):
     changed: list[Sentence]
 
 
+def _drop_refs(match: re.Match) -> str:
+    """Remove brackets that hold only pull request numbers or commit hashes."""
+    parts = match.group(1).split(',')
+    return '' if all(_REF.fullmatch(part.strip()) for part in parts) else match.group(0)
+
+
 @lru_cache(maxsize=20_000)
 def clean_line(text: str) -> str:
     """A changelog line without the parts that only matter on GitHub."""
-    text = _HASH.sub('', str(text or ''))
+    text = _HASH.sub('', ' '.join(str(text or '').split()))
     text = _URL.sub('', _LINK.sub(r'\1', text))
-    text = _REFS.sub('', _CREDIT.sub('', text))
+    text = _BRACKETS.sub(_drop_refs, ' '.join(_CREDIT.sub('', text).split()))
     return ' '.join(text.replace('**', '').split())
 
 

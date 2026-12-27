@@ -1,5 +1,6 @@
 """The plain-English summary: what the model may say, and when it is shown."""
 import json
+import time
 from datetime import timedelta
 
 import pytest
@@ -155,3 +156,10 @@ def test_key_follows_model_and_content():
     assert base == summary_key(app(), items, Settings(local_model='a'))
     assert base != summary_key(app(), items, Settings(local_model='b')) and base != summary_key(app(), items[:1], Settings(local_model='a'))
     assert json.dumps(items)
+
+
+@pytest.mark.parametrize('text', ['(' + ' ' * 50_000 + 'x', '(' * 50_000, '(#1,' * 12_000 + 'x', ' ' * 50_000 + 'x', 'by @' * 12_000])
+def test_clean_line_stays_fast_on_hostile_release_notes(text):
+    started = time.perf_counter()
+    clean_line(text)
+    assert time.perf_counter() - started < 2
