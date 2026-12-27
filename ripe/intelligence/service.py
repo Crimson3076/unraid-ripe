@@ -24,7 +24,8 @@ from .privacy import local_model_url, profile_text, redact_text, sanitize_profil
 PROMPT_VERSION = 'label-v1'
 COMPACT_PROMPT_VERSION = 'label-compact-v1'
 APPLICABILITY_PROMPT_VERSION = 'applicability-v2'
-PROMPTS = (PROMPT_VERSION, COMPACT_PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION)
+SUMMARY_PROMPT_VERSION = 'summary-v1'
+PROMPTS = (PROMPT_VERSION, COMPACT_PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION, SUMMARY_PROMPT_VERSION)
 # Very long notes (Unraid OS docs, monthly Home Assistant releases): risky lines always go to the model,
 # ordinary lines beyond this many are left unlabelled rather than costing many extra batches.
 MAX_MODEL_ITEMS = 120

@@ -49,6 +49,18 @@ const base={app:{id:'docker:drone',name:'DroneMobile',source:'docker',installed_
  assert(d.querySelector('.detail-reason').textContent.includes('Ripe since'),'Past ripening date reads "Ripe since"');
  dom.window.close();
 
+ // A plain-English summary comes first; the developers' wording folds away and unsourced sentences are not shown.
+ const plain={headline:'Adds sensors.',unmentioned:2,sections:{todo:[{text:'Sign in <b>again</b>.',sources:[{release:'2026.6.5',evidence:TOKEN}]}],added:[{text:'New sensors.',sources:[{release:'2026.6.4',evidence:SENSORS}]},{text:'Invented.',sources:[{release:'2026.6.4',evidence:'Not in the notes'}]}]}};
+ dom=await render({...base,pending,history:[],no_notes:[],rollup:{...rollup,plain}});
+ d=dom.window.document;
+ const card=d.querySelector('.rollup-card'),full=card.querySelector('.full-list');
+ assert.deepEqual([...card.querySelectorAll(':scope > .rollup-group h3')].map(x=>x.textContent),['Before you update','What was added']);
+ assert.deepEqual([...card.querySelectorAll(':scope > .rollup-group li > span')].map(x=>x.textContent),['Sign in <b>again</b>.','New sensors.']);
+ assert(card.querySelector(':scope > .rollup-group .quote').textContent.includes(TOKEN),'Each sentence keeps its original line');
+ assert(!full.open&&full.querySelectorAll('.rollup-group').length===3,'The full list stays available, closed');
+ assert(card.textContent.includes('2 smaller notes about possible breaking changes'));
+ dom.window.close();
+
  // Not yet ripe keeps "Next ripening".
  dom=await render({...base,pending:[],history:[],no_notes:[],rollup:null,next_ripe_at:'2999-01-01T00:00:00Z'});
  assert(dom.window.document.querySelector('.detail-reason').textContent.includes('Next ripening'));

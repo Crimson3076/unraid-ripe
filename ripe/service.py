@@ -15,7 +15,8 @@ from .store import Store
 from .progress import PollProgress
 from .sources import collect
 from .sources.collector import container_entity
-from .intelligence import (classify_release, analyze_app_applicability, sanitize_profile, classification_key,
+from .intelligence import (LLMUnavailable, summarise, summary_items, summary_key,
+                           classify_release, analyze_app_applicability, sanitize_profile, classification_key,
                            prompt_digest, build_rollup, build_rollback)
 from .intelligence.evidence import conservative_applicability
 from .intelligence.service import applicability_refs
@@ -154,6 +155,12 @@ class Coordinator:
         view.rollup = build_rollup(app, installed, rollup_latest(app, view.pending), shown,
                                    image_diff=app.detected.get('image_diff'), manifest_diff=app.detected.get('manifest_diff'),
                                    total=len(view.pending))
+        if view.rollup:
+            # Shown only while it still matches the labelled lines it was written from.
+            saved = self.store.get('summary:' + app.id)
+            if saved and saved.get('summary') and saved['key'] == summary_key(app, summary_items(view.rollup, shown), settings):
+                view.rollup['plain'] = saved['summary']
+                view.rollup['headline'] = saved['summary']['headline'] or view.rollup['headline']
         view.rollback = build_rollback(app.installed_version or view.installed_estimate, rollback_window(view.history, settings))
         return view
 
@@ -266,7 +273,7 @@ class Coordinator:
         data['sidecars'] = [Coordinator.card(side) for side in view.sidecars]
         data['app']['detected'] = {k: v for k, v in data['app']['detected'].items() if k == 'mapping_hint'}
         data['tag_quotes'] = quotes
-        data['rollup'] = {'headline': view.rollup['headline']} if view.rollup and view.rollup.get('headline') else None
+        data['rollup'] = {'headline': view.rollup['headline'], 'steps': len(((view.rollup.get('plain') or {}).get('sections') or {}).get('todo', []))} if view.rollup and view.rollup.get('headline') else None
         return data
 
     def dashboard(self) -> dict:
@@ -538,6 +545,33 @@ class Coordinator:
                     for release in current:
                         release.applicability = result.get(release.id) or conservative_applicability(release.classification)
                         self.store.save_release(release)
+                # Phase 3: one local call per app that rewords its labelled lines as a short plain-English summary.
+                for app, generation in refresh:
+                    if self.store.get('generation:' + app.id, 0) != generation:
+                        continue
+                    view = self.with_rollup(build_view(app, self.store.releases(app.id), settings), settings)
+                    items = summary_items(view.rollup, view.pending[-settings.analysis_cap:])
+                    if not items or 'plain' in view.rollup:
+                        continue
+                    key = summary_key(app, items, settings)
+                    if (self.store.get('summary:' + app.id) or {}).get('key') == key:
+                        continue  # answered before, but nothing in it could be verified
+                    if over_budget():
+                        backlog += 1
+                        continue
+                    if not await ready():
+                        break
+                    self.progress.working_on(app.name)
+                    try:
+                        summary = await summarise(app, items, settings, view.latest_version, log_call=self.store.log_llm)
+                    except LLMUnavailable:
+                        tries = self.store.get('retry:' + key, 0)
+                        if tries < TRANSIENT_RETRIES:
+                            self.store.set('retry:' + key, tries + 1)
+                            backlog += 1
+                        continue
+                    if self.store.get('generation:' + app.id, 0) == generation:
+                        self.store.set('summary:' + app.id, {'key': key, 'summary': summary})
                 self.store.set('analysis_backlog', backlog)
                 self.store.set('analysis_finished_at', utcnow().isoformat())
                 failing = {str(e.get('source')) for e in errors}
