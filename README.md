@@ -172,6 +172,8 @@ Unknown applicability is treated conservatively. A “does not apply” conclusi
 4. **Checked against your setup, once per app.** One local call per app looks at every security, breaking and
    migration item in its pending releases with the app's sanitized profile. "Does not apply" and "might apply"
    need an exact quote from the profile; anything unclear stays "applies".
+   Answers are saved per line, so later checks only ask about new lines, or about everything if the profile, model or
+   prompt changed. An answer that cannot be verified is asked for three times, then the line stays "applies".
 
 Labels are cached per release text, prompt and model, and shared by every app that tracks the same upstream.
 Versioned prompts live in [ripe/prompts](ripe/prompts). Public-source labelling can use Ollama, Gemini or both

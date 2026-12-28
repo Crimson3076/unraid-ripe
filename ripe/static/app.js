@@ -192,7 +192,7 @@
       renderStopped(data);renderGroups();renderIntegrations(data.integration_status);renderAutoProfiles(data.auto_profiles||[]);clearError('#dashboard-error');
     } catch(e) {if(!quiet){$('#app-groups').innerHTML='';errorAt('#dashboard-error',e);}}
   }
-  const phaseNames={collecting:'Collecting sources',analysing:'Analysing releases',summarising:'Writing summaries'};
+  const phaseNames={collecting:'Collecting sources',analysing:'Reading new release notes',summarising:'Updating changed summaries'};
   let refreshPoll=async()=>{};
   function pollPercent(s) {
     if(s.phase==='collecting'){const t=s.sources?.total||0;return t?Math.min(100,Math.round(100*s.sources.done/t)):null;}
@@ -218,7 +218,7 @@
     const el=(tag,content,className)=>{const node=document.createElement(tag);if(content!==undefined)node.textContent=content;if(className)node.className=className;return node;};
     const errors=s.errors||[];
     const list=el('dl');
-    [['Phase',phaseNames[s.phase]||(s.last_error?'Stopped':'Finished')],['Sources',`${s.sources?.done??0} of ${s.sources?.total??0}`],['Releases',`${s.releases?.done??0} of ${s.releases?.total??0}`],['Skipped',`${s.releases?.skipped??0} (older than the analysis cap, or no notes)`],['Current',s.current||'—']].forEach(([term,value])=>{list.append(el('dt',term),el('dd',value));});
+    [['Phase',phaseNames[s.phase]||(s.last_error?'Stopped':'Finished')],['Sources',`${s.sources?.done??0} of ${s.sources?.total??0}`],['New release notes read',`${s.releases?.done??0} of ${s.releases?.total??0}`],['Unchanged releases',`${s.unchanged??0} (saved result reused)`],['Summaries rewritten',String(s.summaries??0)],['Skipped',`${s.releases?.skipped??0} (older than the analysis cap, or no notes)`],['Current',s.current||'—']].forEach(([term,value])=>{list.append(el('dt',term),el('dd',value));});
     frag.append(list);
     if(s.last_error)frag.append(el('h4','Check stopped'),el('p',s.last_error));
     frag.append(el('h4','Errors so far'));

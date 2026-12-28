@@ -31,6 +31,8 @@ PROMPTS = (PROMPT_VERSION, COMPACT_PROMPT_VERSION, APPLICABILITY_PROMPT_VERSION,
 MAX_MODEL_ITEMS = 120
 MAX_NOTES = 500_000
 APPLICABILITY_BATCH = 40
+# How often a line is asked when the answer cannot be verified.
+ANSWER_TRIES = 3
 CTX_MARGIN = 1024
 MAX_NUM_CTX = 32768
 LogCall = Callable[[dict[str, Any]], None]
@@ -388,15 +390,61 @@ def applicability_refs(releases: list[Release]) -> list[tuple[str, str, int, dic
     return refs
 
 
-async def analyze_app_applicability(app: AppRecord, releases: list[Release], settings: Settings, *,
-                                    log_call: LogCall = lambda _: None) -> dict[str, list[dict]]:
-    """release id -> applicability list. Anything unanswered or unverifiable stays "applies" (unverified)."""
+def _line_key(ref: tuple[str, str, int, dict, str]) -> str:
+    _, kind, _, item, version = ref
+    text = str(item.get('description') or item.get('evidence') or '')
+    return hashlib.sha256('\0'.join((kind, version, text)).encode()).hexdigest()
+
+
+def _settled(answer: dict | None) -> bool:
+    return bool(answer) and (bool(answer.get('verified')) or answer.get('tries', 0) >= ANSWER_TRIES)
+
+
+def open_questions(releases: list[Release], answers: dict[str, dict]) -> list[tuple[str, str, int, dict, str]]:
+    """The risk lines that still need the model; everything else reuses its saved answer."""
+    return [ref for ref in applicability_refs(releases) if not _settled(answers.get(_line_key(ref)))]
+
+
+def known_applicability(releases: list[Release], answers: dict[str, dict]) -> dict[str, list[dict]]:
+    """release id -> applicability list from saved answers. Lines without a verified answer stay "applies"."""
     output = {r.id: conservative_applicability(r.classification) for r in releases}
-    refs = applicability_refs(releases)
-    if not refs:
-        return output
+    found = {}
+    for ref in applicability_refs(releases):
+        answer = answers.get(_line_key(ref)) or {}
+        if answer.get('verified'):
+            found[ref[:3]] = {'kind': ref[1], 'index': ref[2], 'status': answer['status'], 'reason': answer['reason'],
+                              'evidence': ref[3].get('evidence', ''), 'profile_evidence': answer['profile_evidence'],
+                              'verified': True}
+    for release_id, entries in output.items():
+        entries[:] = [found.get((release_id, e['kind'], e['index']), e) for e in entries]
+    return output
+
+
+def adopt_answers(releases: list[Release], saved: dict[str, list[dict]]) -> dict[str, dict]:
+    """Per-line answers from a saved whole-app result, so an upgrade does not ask everything again."""
+    entries = {(rid, e.get('kind'), e.get('index')): e for rid, rows in saved.items() for e in rows if e.get('verified')}
+    return {_line_key(ref): _answer(entries[ref[:3]]) for ref in applicability_refs(releases) if ref[:3] in entries}
+
+
+def keep_current(releases: list[Release], answers: dict[str, dict]) -> dict[str, dict]:
+    current = {_line_key(ref) for ref in applicability_refs(releases)}
+    return {key: answer for key, answer in answers.items() if key in current}
+
+
+def _answer(entry: dict) -> dict:
+    return {k: entry.get(k, '') for k in ('status', 'reason', 'profile_evidence')} | {'verified': True}
+
+
+async def analyze_app_applicability(app: AppRecord, releases: list[Release], settings: Settings, *,
+                                    log_call: LogCall = lambda _: None,
+                                    answers: dict[str, dict] | None = None) -> dict[str, list[dict]]:
+    """release id -> applicability list. Anything unanswered or unverifiable stays "applies" (unverified).
+
+    answers holds earlier answers per line for the same profile and model. Only open lines are sent, and it is updated
+    in place. A line whose answer cannot be verified is asked ANSWER_TRIES times, then keeps the safe default."""
+    answers = {} if answers is None else answers
+    refs = open_questions(releases, answers)
     text = profile_text(sanitize_profile(app.profile))
-    decided: dict[tuple[str, str, int], dict] = {}
     for start in range(0, len(refs), APPLICABILITY_BATCH):
         group = refs[start:start + APPLICABILITY_BATCH]
         ids = {n: (rid, kind, index, item.get('evidence', '')) for n, (rid, kind, index, item, _) in enumerate(group, start + 1)}
@@ -408,15 +456,15 @@ async def analyze_app_applicability(app: AppRecord, releases: list[Release], set
             part, _ = await _structured('local', settings.local_model, APPLICABILITY_PROMPT_VERSION, payload,
                                         AppliesBatch, settings, None, log_call, 'app:' + app.id, start // APPLICABILITY_BATCH,
                                         lambda parsed, refs=ids: verify_applicability(parsed, refs, text))
-            decided.update(part)
+        except InvalidOutput:
+            part = {}
         except LLMUnavailable:
-            continue
-    for release_id, entries in output.items():
-        for position, entry in enumerate(entries):
-            found = decided.get((release_id, entry['kind'], entry['index']))
-            if found:
-                entries[position] = found
-    return output
+            continue  # no answer at all, so it does not count as a try
+        for ref in group:
+            line = _line_key(ref)
+            found = part.get(ref[:3])
+            answers[line] = _answer(found) if found else {'tries': (answers.get(line) or {}).get('tries', 0) + 1}
+    return known_applicability(releases, answers)
 
 
 async def analyze_applicability(release: Release, app: AppRecord, settings: Settings, *,
