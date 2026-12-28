@@ -19,7 +19,7 @@ from .intelligence import (LLMUnavailable, summarise, summary_items, summary_key
                            classify_release, analyze_app_applicability, sanitize_profile, classification_key,
                            prompt_digest, build_rollup, build_rollback)
 from .intelligence.evidence import conservative_applicability
-from .intelligence.service import applicability_refs
+from .intelligence.service import adopt_answers, keep_current, known_applicability, open_questions
 from .ripeness import build_view, dashboard_sort_key, _STATUS_ORDER
 from .versions import compare_versions, parse_version
 from .analysis_queue import is_pending, newest_first, priority, trivial_notes
@@ -468,9 +468,11 @@ class Coordinator:
                 over_budget = lambda: time.monotonic() - started_analysis > budget
                 backlog = 0
                 # Rollback notes are background work: not counted in progress or the estimate, and only done with time left.
-                pending_count = sum(1 for item in queue if item[0][:2] != ROLLBACK_PRIORITY)
+                pending = [i for i, item in enumerate(queue) if item[0][:2] != ROLLBACK_PRIORITY]
+                fresh = {i for i in pending if not self.already_read(queue[i][3], queue[i][2], settings)}
+                pending_count = len(fresh)
                 self.store.set('analysis_progress', {'done': 0, 'total': pending_count})
-                self.progress.begin_analysis(pending_count, skipped, background=len(queue) - pending_count, budget_seconds=budget)
+                self.progress.begin_analysis(pending_count, skipped, background=len(queue) - len(pending), budget_seconds=budget, unchanged=len(pending) - pending_count)
                 # Phase 1: label releases. Public labels are shared by every app on the same upstream.
                 done = 0
                 for index, (rank, _, app, release, generation) in enumerate(queue):
@@ -480,10 +482,11 @@ class Coordinator:
                         backlog = len(queue) - index
                         break
                     if self.store.get('generation:' + app.id, 0) != generation:
-                        if not background:
+                        if index in fresh:
                             self.progress.release_done(app.name)
                         continue
-                    self.progress.working_on(f'{app.name} (rollback notes)' if background else app.name)
+                    if background or index in fresh:
+                        self.progress.working_on(f'{app.name} (rollback notes)' if background else app.name)
                     started, called = time.monotonic(), False
                     key = classification_key(release, app, settings)
                     cached = self.store.get('classification:' + key)
@@ -507,7 +510,7 @@ class Coordinator:
                         self.store.set('classification:' + key, {'classification':release.classification,'classification_key':release.classification_key, 'model_disagreement':release.model_disagreement})
                     if background:
                         self.progress.background_done()
-                    else:
+                    elif index in fresh:
                         done += 1
                         self.progress.release_done(app.name, time.monotonic() - started if called else None)
                     if self.store.get('generation:' + app.id, 0) != generation:
@@ -523,25 +526,26 @@ class Coordinator:
                     current = [r for r in self.store.releases(app.id) if is_pending(r, app)]
                     if not current:
                         continue
-                    self.progress.working_on(app.name)
                     cache = 'applicability:' + fingerprint([app.profile.model_dump(exclude={'origin'}),
                                                             sorted((r.id, r.classification_key or '') for r in current),
                                                             settings.local_model, settings.ollama_url, prompt_digest()])
-                    result = self.store.get(cache)
-                    if result is None or set(result) != {r.id for r in current}:
-                        if not applicability_refs(current):
-                            result = {r.id: [] for r in current}
-                            self.store.set(cache, result)
-                        elif not over_budget() and await ready():
-                            result = await analyze_app_applicability(app, current, settings, log_call=self.store.log_llm)
-                            # Keep only complete answers; anything unverified is asked again next check.
-                            if all(entry.get('verified') for entries in result.values() for entry in entries):
-                                self.store.set(cache, result)
-                        else:
-                            backlog += 1 if over_budget() else 0
-                            result = {r.id: conservative_applicability(r.classification) for r in current}
+                    scope = fingerprint([app.name, app.profile.model_dump(exclude={'origin'}),
+                                         settings.local_model, settings.ollama_url, prompt_digest()])
+                    saved = self.store.get('applies:' + app.id) or {}
+                    # Answers are kept per line until the setup, model or prompt changes, so a new release only asks
+                    # about its own lines. Results saved per app by older versions are taken over once.
+                    answers = saved['lines'] if saved.get('scope') == scope else adopt_answers(current, self.store.get(cache) or {})
+                    result = None
+                    if open_questions(current, answers):
+                        if over_budget():
+                            backlog += 1
+                        elif await ready():
+                            self.progress.working_on(app.name)
+                            result = await analyze_app_applicability(app, current, settings, log_call=self.store.log_llm, answers=answers)
+                    result = result or known_applicability(current, answers)
                     if self.store.get('generation:' + app.id, 0) != generation:
                         continue
+                    self.store.set('applies:' + app.id, {'scope': scope, 'lines': keep_current(current, answers)})
                     for release in current:
                         release.applicability = result.get(release.id) or conservative_applicability(release.classification)
                         self.store.save_release(release)
@@ -572,6 +576,7 @@ class Coordinator:
                         continue
                     if self.store.get('generation:' + app.id, 0) == generation:
                         self.store.set('summary:' + app.id, {'key': key, 'summary': summary})
+                        self.progress.summary_done()
                 self.store.set('analysis_backlog', backlog)
                 self.store.set('analysis_finished_at', utcnow().isoformat())
                 failing = {str(e.get('source')) for e in errors}
@@ -596,6 +601,12 @@ class Coordinator:
                     self.store.set('poll_again',False)
                     self.progress.start()
                     self.poll_task = asyncio.create_task(self.poll())
+
+    def already_read(self, release: Release, app: AppRecord, settings: Settings) -> bool:
+        """The labels for these exact notes are saved, so this check needs no model call for them."""
+        key = classification_key(release, app, settings)
+        cached = (self.store.get('classification:' + key) or {}).get('classification') or {}
+        return labelled(release, key) or (cached.get('status') == 'ok' and 'items' in cached)
 
     def record_collection(self, apps: list[AppRecord], errors: list[dict]) -> None:
         """Versions are known as soon as collection ends: "last checked" moves now, not after model work."""

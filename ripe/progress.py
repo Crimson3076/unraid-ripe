@@ -27,6 +27,8 @@ class PollProgress:
         self.durations: deque[float] = deque(maxlen=ETA_WINDOW)
         self.calls = 0
         self.background = {'done': 0, 'total': 0}
+        self.unchanged = 0
+        self.summaries = 0
         self.budget_ends: float | None = None
 
     def start(self):
@@ -57,8 +59,11 @@ class PollProgress:
         self.current = ''
 
     # Analysing
-    def begin_analysis(self, total: int, skipped: int = 0, background: int = 0, budget_seconds: float | None = None):
+    def begin_analysis(self, total: int, skipped: int = 0, background: int = 0, budget_seconds: float | None = None,
+                       unchanged: int = 0):
+        """total counts only releases that need reading; unchanged ones reuse their saved result."""
         self.phase = 'analysing'
+        self.unchanged = unchanged
         self.releases = {'done': 0, 'total': total, 'skipped': skipped}
         self.background = {'done': 0, 'total': background}
         self.budget_ends = time.monotonic() + budget_seconds if budget_seconds else None
@@ -91,6 +96,9 @@ class PollProgress:
         self.phase = 'summarising'
         self.current = ''
 
+    def summary_done(self):
+        self.summaries += 1
+
     def finish(self, error: str | None = None):
         self.running = False
         self.phase = 'done'
@@ -109,5 +117,5 @@ class PollProgress:
         return {'running': self.running, 'phase': self.phase, 'started_at': self.started_at,
                 'finished_at': self.finished_at, 'sources': dict(self.sources), 'releases': dict(self.releases),
                 'current': self.current, 'eta_seconds': self.eta_seconds(), 'continues_later': self.continues_later(),
-                'background': dict(self.background), 'last_error': self.last_error,
+                'background': dict(self.background), 'unchanged': self.unchanged, 'summaries': self.summaries, 'last_error': self.last_error,
                 'errors': list(self.errors)}

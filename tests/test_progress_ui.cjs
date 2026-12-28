@@ -54,11 +54,11 @@ async function boot(initial) {
  assert.equal(button.disabled,true);assert.equal(button.getAttribute('aria-disabled'),'true');assert.equal(button.getAttribute('aria-busy'),'true');
  assert.equal(button.textContent.trim(),'Checking… 43%');assert(button.querySelector('.spinner'));
  assert.equal(fill.style.width,'43%');assert.equal(bar.getAttribute('aria-valuenow'),'43');
- assert.equal(line.textContent,'Analysing releases · 43 of 100 · jellyfin · about 6 min left');
+ assert.equal(line.textContent,'Reading new release notes · 43 of 100 · jellyfin · about 6 min left');
  await c.set(running({continues_later:true}));
- assert.equal(line.textContent,'Analysing releases · 43 of 100 · jellyfin · about 6 min left this run, then continues in the background');
+ assert.equal(line.textContent,'Reading new release notes · 43 of 100 · jellyfin · about 6 min left this run, then continues in the background');
  await c.set(running({eta_seconds:null,current:'<b>x</b>'}));
- assert.equal(line.textContent,'Analysing releases · 43 of 100 · <b>x</b>','No ETA before three model calls');
+ assert.equal(line.textContent,'Reading new release notes · 43 of 100 · <b>x</b>','No ETA before three model calls');
  assert.equal(line.querySelector?.('b'),null);
 
  // Panel: per-phase counts, current app, skipped, errors (escaped).
@@ -100,7 +100,7 @@ async function boot(initial) {
  // Reload in the middle of a check shows the progress at once.
  c=await boot(running());({d}=c);
  assert.equal(d.querySelector('#poll-strip').hidden,false);
- assert.equal(d.querySelector('#poll-line').textContent,'Analysing releases · 43 of 100 · jellyfin · about 6 min left');
+ assert.equal(d.querySelector('#poll-line').textContent,'Reading new release notes · 43 of 100 · jellyfin · about 6 min left');
  assert.equal(d.querySelector('#poll-button').getAttribute('aria-busy'),'true');
  assert.equal(c.errors.length,0);c.dom.window.close();
  console.log('Ripe progress UI passed: idle, indeterminate, collecting, analysing, panel, done, failed and reload states.');
